@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import { auditQnxTrace } from "./trace-parser.mjs";
 import { VernierEngine } from "./simulator.mjs";
+import { buildVerificationProof, formatProofMarkdown } from "./proof-export.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.resolve(__dirname, "../web");
@@ -315,6 +316,34 @@ export function createVernierServer({
       } catch (err) {
         return sendJson(res, 500, { error: err?.message || "Sample trace unavailable" });
       }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/proof/export") {
+      const fmt = (url.searchParams.get("format") || "md").toLowerCase();
+      if (fmt !== "md" && fmt !== "json") {
+        return sendJson(res, 400, { error: `Unsupported proof format: ${fmt}` });
+      }
+      const snap = engine.getSnapshot();
+      const proof = buildVerificationProof(snap, lastAudit);
+      if (fmt === "json") {
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="vernier-qnx8-proof.json"',
+          "X-Vernier-SHA256": proof.sha256,
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify(proof, null, 2));
+        return;
+      }
+      const md = formatProofMarkdown(proof);
+      res.writeHead(200, {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="vernier-qnx8-proof.md"',
+        "X-Vernier-SHA256": proof.sha256,
+        "Cache-Control": "no-store",
+      });
+      res.end(md);
+      return;
     }
 
     // Static web instrument assets

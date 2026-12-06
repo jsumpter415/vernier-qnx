@@ -27,7 +27,7 @@ In this 7-step QNX Everywhere Masterclass, you will build, run, stress-test, rac
 
 ---
 
-## Step 1: Verify the 500µs Nominal Lock
+## Step 1: Verify the 500µs Nominal Lock & Zero-Copy `/vernier_ring` SHM
 
 Start the host Flight Recorder:
 ```bash
@@ -41,20 +41,21 @@ On your QNX 8.0 target, launch Layer 1 under the Phoenix supervisor:
 ./backup_watchdog 10.0.2.2 &
 ```
 **What is happening inside the QNX microkernel:**
-- `sentinel_resmgr` registers `/dev/sentinel` via `resmgr_attach()` at `SCHED_FIFO` priority **30** and drops unnecessary privileges via `procmgr_ability()`.
-- `backup_watchdog` runs at `SCHED_FIFO` priority **40** and sends a `VERNIER_MSG_COURSE_CHECK` message every `500µs` via `MsgSendvs()`.
+- `sentinel_resmgr` registers `/dev/sentinel` via `resmgr_attach()` with a multi-core `thread_pool_create()` (`lo_water=2`, `hi_water=4`, `maximum=6`), maps a cache-line-aligned lock-free SPSC shared memory ring (`/vernier_ring`) via `shm_open()`/`mmap()`, and locks down privileges via `procmgr_ability()`.
+- `backup_watchdog` runs at `SCHED_FIFO` priority **40**, sends a `VERNIER_MSG_COURSE_CHECK` message every `500µs` via `MsgSendvs()`, and simultaneously drains `/vernier_ring` with `memory_order_acquire` to measure zero-copy SHM latency (`shm_rtt_us`) against synchronous `MsgSend` RTT.
 - Both processes timestamp every exchange with `ClockCycles()` and stamp markers into QNX’s kernel trace buffer via `TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, ...)`.
 
-**Verify on the oscilloscope:** CH1 (Primary) and CH2 (Backup RTT) stay comfortably below the `250µs` amber SLA ceiling. Click **Audit .kev Trace** to run the independent `traceprinter` auditor.
+**Verify on the oscilloscope:** CH1 (Primary) and CH2 (Backup RTT) stay comfortably below the `250µs` amber SLA ceiling, while the **Zero-Copy SHM** lower-bezel readout shows `~1.8–4.5µs` (~10× faster than synchronous IPC). Click **Audit .kev Trace** to run the independent `traceprinter` auditor.
 
 ---
 
-## Step 2: Inspect POSIX `/dev/sentinel` (`cat` / `echo`)
+## Step 2: Inspect POSIX `/dev/sentinel` (`cat`, `echo`, and `devctl`)
 
-Because `/dev/sentinel` is a true QNX Resource Manager implementing `io_read` and `io_write`, any standard POSIX tool on the QNX shell can inspect telemetry or inject faults—no custom RPC client required:
+Because `/dev/sentinel` is a true QNX Resource Manager implementing `io_read`, `io_write`, `io_devctl`, and `iofunc_notify`, both standard POSIX shell tools and typed `devctl()` clients can inspect telemetry or inject faults:
 
 ```sh
 cat /dev/sentinel
+vernier-fault stats
 echo "drift on" > /dev/sentinel
 cat /dev/sentinel
 echo "reset" > /dev/sentinel
@@ -62,8 +63,9 @@ echo "reset" > /dev/sentinel
 
 **What to observe:**
 - `cat /dev/sentinel` returns live telemetry (`seq`, `handler_us`, `drift`, `priority`, `fault_mask`, `reset_epoch`).
-- `echo "<fault> on|off" > /dev/sentinel` (`drift`, `cpu`, `prio`, `kill`, `reset`) toggles faults directly through the QNX pathname namespace.
-- After attaching `/dev/sentinel`, `sentinel_resmgr` calls `procmgr_ability()` to lock down its process capabilities while retaining only `PROCMGR_AID_PRIORITY` and `PROCMGR_AID_TRACE`.
+- `vernier-fault stats` invokes `devctl(fd, DCMD_VERNIER_GET_STATS, &stats, sizeof(stats), NULL)` to read typed kernel-level counters directly from the resource manager.
+- `echo "<fault> on|off" > /dev/sentinel` (`drift`, `cpu`, `prio`, `kill`, `reset`) toggles faults and triggers `iofunc_notify_trigger()` notifications.
+- After creating `/vernier_ring` and attaching `/dev/sentinel`, `sentinel_resmgr` calls `procmgr_ability()` to lock down its process capabilities while retaining only `PROCMGR_AID_PRIORITY` and `PROCMGR_AID_TRACE`.
 
 ---
 
@@ -108,7 +110,7 @@ Click **Reset Watchdog Latch**, then throw **KILL PRIMARY** (or run `echo "kill 
 
 ---
 
-## Step 7: Multi-Core `.kev` Swimlane Forensics
+## Step 7: Multi-Core `.kev` Swimlane Forensics & SHA-256 Proof Certificate Export
 
 Capture a real QNX 8.0 kernel trace from your Mac host:
 ```bash
@@ -117,6 +119,8 @@ npm run qnx:trace
 Or open the **LOG** folio on the right margin and **drag-and-drop** any `.kev` or `traceprinter` `.trace.txt` file directly into the recessed **DROP .KEV OR .TRACE.TXT CAPTURE** well (uploads `.kev` to `POST /api/trace/kev` for automatic Docker `traceprinter` decoding, and `.txt` to `POST /api/trace/ingest`).
 
 Switch the top Center Graticule bezel toggle from **SCOPE** to **SWIMLANE**:
-- Inspect **CPU 0 / CPU 1** kernel thread execution spans color-coded by QNX priority and state.
+- Inspect **CPU 0 / CPU 1** multi-core `thread_pool_create()` execution spans color-coded by QNX priority and state.
 - Scrub the hairline cursor across VERNIER user-event markers (`COURSE_OK`, `SND_PULSE`, `THPRIORITY`, `FAILOVER_*`, `PHOENIX_RESPAWN`).
 - Verify the **IPC Message-Passing & Pulse Graph** along the lower strip showing exact IPC counts, `p50` latencies, and failover pulses between Primary, Backup, and Supervisor PIDs.
+
+Finally, click **Export Proof (.MD)** or **Export Proof (.JSON)** inside the **LOG** folio audit strip to download a deterministic **SHA-256 Verification Proof Certificate** (`GET /api/proof/export?format=md|json`, stamped with `X-Vernier-SHA256`) summarizing IPC percentiles, zero-copy SHM speedup, Linux CFS jitter comparison, Phoenix recovery time, and trace audit markers.

@@ -54,6 +54,8 @@ const els = {
   valDrift: document.getElementById("val-drift"),
   valPrio: document.getElementById("val-prio"),
   valPeak: document.getElementById("val-peak"),
+  cellShm: document.getElementById("cell-shm"),
+  valShm: document.getElementById("val-shm"),
   cellLinux: document.getElementById("cell-linux"),
   valLinux: document.getElementById("val-linux"),
   cursorHint: document.getElementById("cursor-hint"),
@@ -64,6 +66,9 @@ const els = {
   auditSamples: document.getElementById("audit-samples"),
   auditVerdict: document.getElementById("audit-verdict"),
   auditMetrics: document.getElementById("audit-metrics"),
+  btnExportMd: document.getElementById("btn-export-md"),
+  btnExportJson: document.getElementById("btn-export-json"),
+  proofStatus: document.getElementById("proof-status"),
   traceDropwell: document.getElementById("trace-dropwell"),
   dropwellStatus: document.getElementById("dropwell-status"),
   traceFileInput: document.getElementById("trace-file-input"),
@@ -82,6 +87,12 @@ function updateScopeReadouts(sample, isPinned) {
   els.valDrift.classList.toggle("readout-val--amber", sample.drift > sample.driftLimit);
 
   els.valPrio.textContent = `PRIO ${sample.activePriority}`;
+
+  if (els.valShm) {
+    const shmUs = Number(sample.shmRttUs ?? 0);
+    const ratio = Number(sample.shmSpeedupRatio ?? (shmUs > 0 ? sample.backupRttUs / shmUs : 0));
+    els.valShm.textContent = `${shmUs.toFixed(2)} µs · ${ratio.toFixed(1)}×`;
+  }
 
   if (state.compareLinux) {
     const linuxUs = Number(sample.linuxRttUs ?? 0);
@@ -145,6 +156,7 @@ function setGraticuleView(mode) {
   els.swimlaneCanvas.hidden = isScope;
   els.legendScope.hidden = !isScope;
   els.legendSwimlane.hidden = isScope;
+  if (els.cellShm) els.cellShm.hidden = !isScope;
   els.cellLinux.hidden = !isScope || !state.compareLinux;
 
   if (isScope) {
@@ -248,21 +260,42 @@ function renderLedger(entries) {
 
 function renderCodelab() {
   els.labProgress.textContent = `${state.completedSteps.size} / ${CODELAB_STEPS.length}`;
-  els.codelabContainer.innerHTML = CODELAB_STEPS.map((step, idx) => {
+  const frag = document.createDocumentFragment();
+  CODELAB_STEPS.forEach((step, idx) => {
     const done = state.completedSteps.has(step.id);
     const active = idx === state.activeLabStep;
-    return `
-      <article class="codelab-step" data-complete="${done}" data-active="${active}">
-        <div class="codelab-step-head">
-          <span>${step.stepNum}. ${step.title}</span>
-          <span>${done ? "VERIFIED" : "PENDING"}</span>
-        </div>
-        <p class="codelab-body">${step.summary}</p>
-        <pre class="codelab-cmd">${step.command}</pre>
-        <p class="codelab-body"><strong>Expected:</strong> ${step.expected}</p>
-      </article>
-    `;
-  }).join("");
+
+    const article = document.createElement("article");
+    article.className = "codelab-step";
+    article.dataset.complete = String(done);
+    article.dataset.active = String(active);
+
+    const head = document.createElement("div");
+    head.className = "codelab-step-head";
+    const titleSpan = document.createElement("span");
+    titleSpan.textContent = `${step.stepNum}. ${step.title}`;
+    const statusSpan = document.createElement("span");
+    statusSpan.textContent = done ? "VERIFIED" : "PENDING";
+    head.append(titleSpan, statusSpan);
+
+    const summary = document.createElement("p");
+    summary.className = "codelab-body";
+    summary.textContent = step.summary;
+
+    const cmd = document.createElement("pre");
+    cmd.className = "codelab-cmd";
+    cmd.textContent = step.command;
+
+    const exp = document.createElement("p");
+    exp.className = "codelab-body";
+    const strong = document.createElement("strong");
+    strong.textContent = "Expected: ";
+    exp.append(strong, document.createTextNode(step.expected));
+
+    article.append(head, summary, cmd, exp);
+    frag.append(article);
+  });
+  els.codelabContainer.replaceChildren(frag);
 
   // Highlight guided fault switch in Left Control Bay
   const currentStep = CODELAB_STEPS[state.activeLabStep];
@@ -351,6 +384,34 @@ async function uploadTraceFile(file) {
 // Wire Graticule Mode Bezel Toggle (SCOPE / SWIMLANE)
 els.btnViewScope.addEventListener("click", () => setGraticuleView("scope"));
 els.btnViewSwimlane.addEventListener("click", () => setGraticuleView("swimlane"));
+
+// Wire Cryptographic Verification Proof Export (.MD / .JSON)
+async function exportProof(format) {
+  const fmt = format === "json" ? "json" : "md";
+  els.proofStatus.textContent = `EXPORTING PROOF (.${fmt.toUpperCase()})...`;
+  try {
+    const res = await fetch(`/api/proof/export?format=${fmt}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const sha = res.headers.get("X-Vernier-SHA256") || "";
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fmt === "json" ? "vernier-qnx8-proof.json" : "vernier-qnx8-proof.md";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    els.proofStatus.textContent = sha
+      ? `PROOF .${fmt.toUpperCase()} · SHA-256 ${sha.slice(0, 12)}…`
+      : `PROOF .${fmt.toUpperCase()} DOWNLOADED`;
+  } catch (err) {
+    els.proofStatus.textContent = `PROOF EXPORT ERR: ${err.message}`;
+  }
+}
+
+els.btnExportMd.addEventListener("click", () => exportProof("md"));
+els.btnExportJson.addEventListener("click", () => exportProof("json"));
 
 // Wire Compare Linux Bezel Toggle
 els.btnCompareLinux.addEventListener("click", () => {

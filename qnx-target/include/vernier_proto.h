@@ -1,9 +1,11 @@
 #ifndef VERNIER_PROTO_H
 #define VERNIER_PROTO_H
 
+#include <stdatomic.h>
 #include <stdint.h>
 
 #ifdef __QNX__
+#include <devctl.h>
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
 #define VERNIER_MSG_BASE          (_IO_MAX + 100)
@@ -19,6 +21,8 @@
 
 #define VERNIER_DEVICE_PATH       "/dev/sentinel"
 #define VERNIER_CHANNEL_NAME      "vernier_watchdog_peer"
+#define VERNIER_SHM_NAME          "/vernier_ring"
+#define VERNIER_RING_SLOTS        64u
 
 /* Hard real-time microsecond SLA contract */
 #define VERNIER_CYCLE_PERIOD_US   500u   /* 2 kHz mutual-check cadence */
@@ -83,6 +87,46 @@ typedef struct {
     uint16_t action;         /* 1 = enable fault, 0 = clear fault, 2 = reset latch */
     uint32_t fault_mask;
 } vernier_fault_msg_t;
+
+/* Typed resource manager telemetry snapshot returned by DCMD_VERNIER_GET_STATS */
+typedef struct {
+    uint32_t seq;
+    uint32_t fault_mask;
+    uint32_t reset_epoch;
+    uint32_t active_priority;
+    uint32_t ring_head;
+    uint32_t ring_slots;
+    double   last_handler_us;
+    double   last_drift;
+} vernier_stats_t;
+
+/* Cache-line-aligned lock-free SPSC shared memory ring (/vernier_ring) */
+typedef struct {
+    uint32_t seq;
+    uint32_t fault_mask;
+    uint32_t reset_epoch;
+    uint32_t _pad;
+    uint64_t tx_cycles;
+    double   handler_us;
+    double   drift;
+} vernier_ring_slot_t;
+
+typedef struct {
+    _Alignas(64) _Atomic uint32_t head;
+    _Alignas(64) _Atomic uint32_t tail;
+    _Alignas(64) vernier_ring_slot_t slots[VERNIER_RING_SLOTS];
+} vernier_shm_ring_t;
+
+/* QNX devctl() command codes for /dev/sentinel */
+#ifdef __QNX__
+#define DCMD_VERNIER_GET_STATS    __DIOF(_DCMD_MISC, 1, vernier_stats_t)
+#define DCMD_VERNIER_SET_FAULT    __DIOT(_DCMD_MISC, 2, vernier_fault_msg_t)
+#define DCMD_VERNIER_RESET        __DION(_DCMD_MISC, 3)
+#else
+#define DCMD_VERNIER_GET_STATS    0x1001
+#define DCMD_VERNIER_SET_FAULT    0x1002
+#define DCMD_VERNIER_RESET        0x1003
+#endif
 
 static inline uint32_t vernier_compute_checksum(uint32_t seq, double heading, double velocity) {
     uint64_t h = (uint64_t)(int64_t)(heading * 100000.0);

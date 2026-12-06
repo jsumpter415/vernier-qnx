@@ -1,9 +1,10 @@
 /*
- * VERNIER Layer 3 — QNX Target Fault-Injection CLI
- * Sends VERNIER_MSG_INJECT_FAULT to /dev/sentinel via QNX MsgSend.
- * Usage: vernier-fault <cpu|prio|drift|kill|reset> [on|off]
+ * VERNIER Layer 3 — QNX Target Fault-Injection & Diagnostics CLI
+ * Sends VERNIER_MSG_INJECT_FAULT via MsgSend or queries DCMD_VERNIER_GET_STATS via devctl.
+ * Usage: vernier-fault <cpu|prio|drift|kill|reset|stats> [on|off]
  */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 #ifdef __QNX__
+#include <devctl.h>
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
 #endif
@@ -19,8 +21,34 @@
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <cpu|prio|drift|kill|reset> [on|off]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <cpu|prio|drift|kill|reset|stats> [on|off]\n", argv[0]);
         return EXIT_FAILURE;
+    }
+
+    if (strcmp(argv[1], "stats") == 0) {
+#ifdef __QNX__
+        int fd = open(VERNIER_DEVICE_PATH, O_RDONLY);
+        if (fd < 0) {
+            perror("open(/dev/sentinel)");
+            return EXIT_FAILURE;
+        }
+        vernier_stats_t stats;
+        memset(&stats, 0, sizeof(stats));
+        int rc = devctl(fd, DCMD_VERNIER_GET_STATS, &stats, sizeof(stats), NULL);
+        close(fd);
+        if (rc != EOK) {
+            fprintf(stderr, "devctl(DCMD_VERNIER_GET_STATS) failed: %s\n", strerror(rc));
+            return EXIT_FAILURE;
+        }
+        printf("[VERNIER-STATS] seq=%u handler_us=%.2f drift=%.5f priority=%u "
+               "fault_mask=0x%02x reset_epoch=%u ring_head=%u ring_slots=%u\n",
+               stats.seq, stats.last_handler_us, stats.last_drift,
+               stats.active_priority, stats.fault_mask, stats.reset_epoch,
+               stats.ring_head, stats.ring_slots);
+#else
+        printf("[VERNIER-STATS] Host dry-run: DCMD_VERNIER_GET_STATS on %s\n", VERNIER_DEVICE_PATH);
+#endif
+        return EXIT_SUCCESS;
     }
 
     vernier_fault_msg_t msg = {

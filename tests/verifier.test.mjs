@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { auditQnxTrace, buildIpcGraph, buildSwimlane, parseTraceLine } from "../server/trace-parser.mjs";
 import { VernierEngine } from "../server/simulator.mjs";
 import { createVernierServer } from "../server/server.mjs";
+import { buildVerificationProof, formatProofMarkdown } from "../server/proof-export.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SAMPLE_TRACE = fs.readFileSync(
@@ -236,6 +237,93 @@ test("Server ingests live Linux baseline UDP packets and exposes linuxRttUs on f
     assert.equal(snap.latest.backupRttUs, 29.4);
   } finally {
     sender.close();
+    await srv.close();
+  }
+});
+
+test("VernierEngine computes deterministic shmRttUs and shmSpeedupRatio in replay and live modes", () => {
+  const engine = new VernierEngine();
+  for (let i = 0; i < 8; i++) {
+    const f = engine.step();
+    assert.ok(f.shmRttUs >= 1.8 && f.shmRttUs <= 4.5, `expected 1.8-4.5us, got ${f.shmRttUs}`);
+    const expectedRatio = Number((f.backupRttUs / Math.max(0.5, f.shmRttUs)).toFixed(1));
+    assert.equal(f.shmSpeedupRatio, expectedRatio);
+  }
+
+  engine.setMode("live_qemu");
+  const liveWithShm = engine.ingestLiveUdpPacket({
+    layer: "backup",
+    seq: 100,
+    rtt_us: 26.4,
+    shm_rtt_us: 1.95,
+    drift: 0.001,
+    verdict: "NOMINAL",
+  });
+  assert.equal(liveWithShm.shmRttUs, 1.95);
+  assert.equal(liveWithShm.shmSpeedupRatio, Number((26.4 / 1.95).toFixed(1)));
+
+  const liveFallback = engine.ingestLiveUdpPacket({
+    layer: "backup",
+    seq: 101,
+    rtt_us: 24.0,
+    drift: 0.001,
+    verdict: "NOMINAL",
+  });
+  assert.equal(liveFallback.shmRttUs, 2.4);
+  assert.equal(liveFallback.shmSpeedupRatio, 10.0);
+});
+
+test("buildVerificationProof produces deterministic SHA-256 digest and formatted Markdown", () => {
+  const engine = new VernierEngine();
+  engine.step();
+  const snap = engine.getSnapshot();
+  const audit = auditQnxTrace(SAMPLE_TRACE);
+
+  const proofA = buildVerificationProof(snap, audit);
+  const proofB = buildVerificationProof({ ...snap, mode: snap.mode }, { ...audit });
+  assert.match(proofA.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(proofA.sha256, proofB.sha256);
+  assert.equal(proofA.verdict, "FAULT_CAUGHT_WITHIN_BUDGET");
+  assert.ok(proofA.shmStats.latestUs >= 1.8 && proofA.shmStats.latestUs <= 4.5);
+  assert.ok(proofA.shmStats.speedupRatio > 1);
+
+  const mutated = buildVerificationProof({ ...snap, clockCyclesHz: 500000000 }, audit);
+  assert.notEqual(proofA.sha256, mutated.sha256);
+
+  const md = formatProofMarkdown(proofA);
+  assert.ok(md.includes(proofA.sha256));
+  assert.ok(md.includes("VERNIER"));
+  assert.ok(md.includes("/vernier_ring"));
+});
+
+test("GET /api/proof/export serves downloadable Markdown and JSON proofs with X-Vernier-SHA256", async () => {
+  const srv = createVernierServer({ port: 0, enableUdp: false });
+  const port = await srv.listen();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const jsonRes = await fetch(`${base}/api/proof/export?format=json`);
+    assert.equal(jsonRes.status, 200);
+    assert.match(jsonRes.headers.get("content-type"), /application\/json/);
+    assert.match(jsonRes.headers.get("content-disposition"), /attachment; filename="vernier-qnx8-proof\.json"/);
+    const jsonSha = jsonRes.headers.get("x-vernier-sha256");
+    assert.match(jsonSha, /^[0-9a-f]{64}$/);
+    const proofObj = await jsonRes.json();
+    assert.equal(proofObj.sha256, jsonSha);
+    assert.ok(proofObj.ipcStats && proofObj.shmStats && proofObj.linuxComparison);
+
+    const mdRes = await fetch(`${base}/api/proof/export?format=md`);
+    assert.equal(mdRes.status, 200);
+    assert.match(mdRes.headers.get("content-type"), /text\/markdown/);
+    assert.match(mdRes.headers.get("content-disposition"), /attachment; filename="vernier-qnx8-proof\.md"/);
+    const mdSha = mdRes.headers.get("x-vernier-sha256");
+    assert.match(mdSha, /^[0-9a-f]{64}$/);
+    const mdBody = await mdRes.text();
+    assert.ok(mdBody.includes(mdSha));
+
+    const badRes = await fetch(`${base}/api/proof/export?format=xml`);
+    assert.equal(badRes.status, 400);
+  } finally {
     await srv.close();
   }
 });

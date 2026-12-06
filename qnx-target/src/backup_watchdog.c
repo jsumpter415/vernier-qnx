@@ -19,6 +19,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 
 #ifdef __QNX__
@@ -101,6 +102,19 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[VERNIER-BACKUP] Waiting for %s: %s\n", VERNIER_DEVICE_PATH, strerror(errno));
     }
 
+    vernier_shm_ring_t *shm_ring = NULL;
+    {
+        int sfd = shm_open(VERNIER_SHM_NAME, O_RDWR, 0);
+        if (sfd >= 0) {
+            void *ptr = mmap(NULL, sizeof(vernier_shm_ring_t),
+                             PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+            close(sfd);
+            if (ptr != MAP_FAILED) {
+                shm_ring = (vernier_shm_ring_t *)ptr;
+            }
+        }
+    }
+
     uint32_t seq = 0;
     uint32_t seen_reset_epoch = 0;
     int latched_failover = 0;
@@ -108,6 +122,7 @@ int main(int argc, char **argv) {
     int primary_lost = (fd < 0);
     uint64_t primary_lost_cycles = primary_lost ? now_cycles() : 0ULL;
     double last_recovery_us = 0.0;
+    double last_shm_rtt_us = 0.0;
 
     printf("[VERNIER-BACKUP] Armed at SCHED_FIFO prio=40 (SLA=%.0fµs, cadence=%uµs)\n",
            sla_deadline_us, VERNIER_CYCLE_PERIOD_US);
@@ -159,6 +174,37 @@ int main(int argc, char **argv) {
 #endif
         uint64_t t1 = now_cycles();
         double rtt_us = cycles_to_us(t1 - t0);
+
+        /* Drain lock-free SPSC /vernier_ring with acquire semantics for zero-copy SHM latency */
+        if (shm_ring == NULL) {
+            int sfd = shm_open(VERNIER_SHM_NAME, O_RDWR, 0);
+            if (sfd >= 0) {
+                void *ptr = mmap(NULL, sizeof(vernier_shm_ring_t),
+                                 PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+                close(sfd);
+                if (ptr != MAP_FAILED) {
+                    shm_ring = (vernier_shm_ring_t *)ptr;
+                }
+            }
+        }
+        if (shm_ring != NULL) {
+            uint32_t head = atomic_load_explicit(&shm_ring->head, memory_order_acquire);
+            uint32_t tail = atomic_load_explicit(&shm_ring->tail, memory_order_relaxed);
+            if ((uint32_t)(head - tail) > VERNIER_RING_SLOTS) {
+                tail = head - VERNIER_RING_SLOTS;
+            }
+            uint64_t drain_cyc = now_cycles();
+            while (tail != head) {
+                const vernier_ring_slot_t *slot = &shm_ring->slots[tail % VERNIER_RING_SLOTS];
+                if (drain_cyc >= slot->tx_cycles) {
+                    last_shm_rtt_us = cycles_to_us(drain_cyc - slot->tx_cycles);
+                } else {
+                    last_shm_rtt_us = 0.0;
+                }
+                tail++;
+            }
+            atomic_store_explicit(&shm_ring->tail, tail, memory_order_release);
+        }
 
         if (ipc_ok && primary_lost) {
             last_recovery_us = cycles_to_us(t1 - primary_lost_cycles);
@@ -213,17 +259,19 @@ int main(int argc, char **argv) {
 #endif
         prev_fault_state = (pulse_code != 0);
 
-        char telemetry[416];
+        char telemetry[448];
         snprintf(telemetry, sizeof(telemetry),
-                 "{\"layer\":\"backup\",\"seq\":%u,\"rtt_us\":%.2f,\"drift\":%.5f,"
+                 "{\"layer\":\"backup\",\"seq\":%u,\"rtt_us\":%.2f,\"shm_rtt_us\":%.2f,\"drift\":%.5f,"
                  "\"priority\":40,\"latched\":%d,\"recovery_us\":%.2f,\"verdict\":\"%s\"}\n",
-                 seq, rtt_us, rep.measured_drift, latched_failover, last_recovery_us, verdict);
+                 seq, rtt_us, last_shm_rtt_us, rep.measured_drift,
+                 latched_failover, last_recovery_us, verdict);
         sendto(udp_sock, telemetry, strlen(telemetry), 0,
                (struct sockaddr *)&host_addr, sizeof(host_addr));
 
         usleep(VERNIER_CYCLE_PERIOD_US);
     }
 
+    if (shm_ring != NULL) munmap(shm_ring, sizeof(vernier_shm_ring_t));
     if (fd >= 0) close(fd);
     close(udp_sock);
     return EXIT_SUCCESS;

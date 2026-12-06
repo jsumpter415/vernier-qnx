@@ -8,22 +8,22 @@ export const CODELAB_STEPS = [
   {
     id: "step-baseline",
     stepNum: 1,
-    title: "Verify 500µs Nominal Lock",
+    title: "500µs Nominal Lock & Zero-Copy SHM",
     targetFault: null,
     summary:
-      "Observe CH1 (/dev/sentinel) and CH2 (Backup Peer) running synchronous QNX MsgSend/MsgReply course checks under 50µs. Click 'Audit .kev Trace' to inspect a real QNX 8.0 traceprinter capture.",
+      "Observe CH1 (/dev/sentinel) and CH2 (Backup Peer) running synchronous QNX MsgSend/MsgReply under 50µs alongside the lock-free /vernier_ring Zero-Copy SHM readout (~2µs, ~10× faster). Click 'Audit .kev Trace' to verify.",
     command: "tracelogger -w -s 2 -f /tmp/vernier.kev && traceprinter -f /tmp/vernier.kev",
-    expected: "CH1/CH2 remain well below the 250µs amber SLA hairline at PRIO 30.",
+    expected: "CH1/CH2 stay well below the 250µs SLA hairline; Zero-Copy SHM reads ~1.8–4.5µs.",
   },
   {
     id: "step-posix",
     stepNum: 2,
-    title: "POSIX /dev/sentinel (cat / echo)",
+    title: "POSIX /dev/sentinel (cat / echo / devctl)",
     targetFault: null,
     summary:
-      "Because /dev/sentinel is a native QNX Resource Manager with io_read, io_write, and procmgr_ability() least-privilege sandboxing, any POSIX shell can read live telemetry or inject faults without custom clients.",
-    command: 'cat /dev/sentinel\necho "drift on" > /dev/sentinel && echo "reset" > /dev/sentinel',
-    expected: "cat prints live JSON/KV telemetry (seq, handler_us, drift, prio); echo toggles faults in real time.",
+      "Because /dev/sentinel is a multi-threaded QNX Resource Manager (thread_pool_create, io_read, io_write, io_devctl, iofunc_notify, procmgr_ability), inspect it with standard POSIX tools or typed devctl() stats.",
+    command: 'cat /dev/sentinel\nvernier-fault stats\necho "drift on" > /dev/sentinel && echo "reset" > /dev/sentinel',
+    expected: "cat prints live JSON telemetry; vernier-fault stats queries DCMD_VERNIER_GET_STATS via devctl().",
   },
   {
     id: "step-cpu-linux",
@@ -68,11 +68,11 @@ export const CODELAB_STEPS = [
   {
     id: "step-swimlane",
     stepNum: 7,
-    title: "Multi-Core .kev Swimlane Forensics",
+    title: "Multi-Core Swimlane & SHA-256 Proof Export",
     targetFault: null,
     summary:
-      "Toggle the top graticule bezel to SWIMLANE and drop a .kev or .trace.txt capture into the LOG folio well. Inspect CPU0/CPU1 thread execution spans, IPC message-passing edges, and failover pulse markers.",
-    command: "npm run qnx:trace   # or drop captures/vernier_live.kev into LOG folio",
-    expected: "CPU0/CPU1 swimlane bands, VERNIER markers, and IPC p50/pulse topology render immediately.",
+      "Toggle the top graticule bezel to SWIMLANE to inspect thread_pool_create() CPU0/CPU1 execution spans, IPC edges, and pulse markers. Then click 'Export Proof (.MD)' or '(.JSON)' in the LOG folio for a SHA-256 signed certificate.",
+    command: "npm run qnx:trace   # or Export Proof (.MD / .JSON) in LOG folio",
+    expected: "CPU0/CPU1 swimlane + IPC graph render immediately; Proof Certificate downloads with X-Vernier-SHA256.",
   },
 ];

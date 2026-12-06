@@ -174,6 +174,10 @@
             <span id="key-cell-4" class="readout-key">Peak / SLA</span>
             <span id="val-peak" class="readout-val">0.0 / 250 µs</span>
           </div>
+          <div id="cell-shm" class="readout-cell">
+            <span class="readout-key">Zero-Copy SHM</span>
+            <span id="val-shm" class="readout-val">0.00 µs · 0.0×</span>
+          </div>
           <div id="cell-linux" class="readout-cell" hidden>
             <span class="readout-key">Linux CFS (CH4)</span>
             <span id="val-linux" class="readout-val">0.0 µs</span>
@@ -227,6 +231,15 @@
           </span>
           <span id="audit-verdict" class="audit-verdict" data-warn="false">LOADING...</span>
           <span id="audit-metrics" class="clock-readout">p50: — · p99: — · Pulses: 0</span>
+          <div class="proof-export-rack" role="group" aria-label="Export cryptographic verification proof">
+            <button id="btn-export-md" type="button" class="bezel-btn bezel-btn--compact">
+              Export Proof (.MD)
+            </button>
+            <button id="btn-export-json" type="button" class="bezel-btn bezel-btn--compact">
+              Export Proof (.JSON)
+            </button>
+          </div>
+          <span id="proof-status" class="clock-readout">SHA-256 CERTIFICATE READY</span>
         </div>
 
         <div

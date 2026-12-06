@@ -572,6 +572,15 @@ body {
   color: var(--amber);
 }
 
+.proof-export-rack {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-2);
+  padding: var(--space-1);
+  background-color: var(--chassis-deep);
+  border: 1px solid var(--chassis-groove);
+}
+
 /* Recessed .kev / .trace.txt Drag-and-Drop Well */
 .trace-dropwell {
   display: flex;

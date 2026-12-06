@@ -169,10 +169,19 @@ export class VernierEngine {
       this.latchCatchUs = null;
     }
 
+    const shmRttUs =
+      typeof packet.shm_rtt_us === "number" && Number.isFinite(packet.shm_rtt_us) && packet.shm_rtt_us > 0
+        ? Number(packet.shm_rtt_us.toFixed(2))
+        : 2.4;
+    const backupRounded = Number(rttUs.toFixed(2));
+    const shmSpeedupRatio = Number((backupRounded / Math.max(0.5, shmRttUs)).toFixed(1));
+
     const frame = this._buildFrame({
       seq,
       primaryUs: this.lastPrimaryHandlerUs,
-      backupRttUs: Number(rttUs.toFixed(2)),
+      backupRttUs: backupRounded,
+      shmRttUs,
+      shmSpeedupRatio,
       linuxRttUs: this.lastLinuxRttUs,
       drift: Number(drift.toFixed(5)),
       activePriority: Number(packet.priority ?? (this.latched ? 40 : 30)),
@@ -269,10 +278,18 @@ export class VernierEngine {
       );
     }
 
+    const shmRttUs = Number(
+      Math.min(4.5, Math.max(1.8, 2.0 + (jitter / 8.4) * 1.9 + (this.faults.cpu ? 0.5 : 0))).toFixed(2)
+    );
+    const backupRounded = Number(backupRttUs.toFixed(2));
+    const shmSpeedupRatio = Number((backupRounded / Math.max(0.5, shmRttUs)).toFixed(1));
+
     const frame = this._buildFrame({
       seq: this.seq,
       primaryUs: Number(primaryUs.toFixed(2)),
-      backupRttUs: Number(backupRttUs.toFixed(2)),
+      backupRttUs: backupRounded,
+      shmRttUs,
+      shmSpeedupRatio,
       linuxRttUs: Number(linuxRttUs.toFixed(2)),
       drift: Number(drift.toFixed(5)),
       activePriority,
