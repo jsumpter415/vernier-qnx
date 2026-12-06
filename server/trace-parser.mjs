@@ -64,6 +64,324 @@ export function parseTraceLine(rawLine, index = 0, cyclesPerSec = 1000000000) {
 }
 
 /**
+ * Build a multi-core CPU swimlane timeline + event markers from parsed trace events.
+ */
+export function buildSwimlane(events) {
+  if (!Array.isArray(events) || events.length === 0) {
+    return {
+      cpus: [0, 1],
+      tMinUs: 0,
+      tMaxUs: 0,
+      spans: [],
+      markers: [],
+    };
+  }
+
+  const sorted = [...events].sort((a, b) => a.timeUs - b.timeUs);
+  const cpuSet = new Set([0, 1]);
+  for (const ev of sorted) {
+    if (Number.isFinite(ev.cpu)) cpuSet.add(ev.cpu);
+  }
+  const cpus = [...cpuSet].sort((a, b) => a - b);
+
+  const tMinUs = Number(sorted[0].timeUs.toFixed(2));
+  let tMaxUs = Number(sorted[sorted.length - 1].timeUs.toFixed(2));
+  const totalRange = Math.max(tMaxUs - tMinUs, 100);
+  const defaultDur = Number(Math.max(6, Math.min(40, totalRange * 0.008)).toFixed(2));
+
+  const spans = [];
+  const markers = [];
+  const activeByCpu = new Map();
+
+  for (const ev of sorted) {
+    const cpu = Number.isFinite(ev.cpu) ? ev.cpu : 0;
+
+    if (ev.eventClass === "THREAD") {
+      if (ev.eventName === "THRUNNING") {
+        const prev = activeByCpu.get(cpu);
+        if (prev) {
+          const endUs =
+            ev.timeUs > prev.startUs && ev.timeUs - prev.startUs <= 5000
+              ? ev.timeUs
+              : Number((prev.startUs + defaultDur).toFixed(2));
+          spans.push({ ...prev, endUs: Number(endUs.toFixed(2)) });
+        }
+        activeByCpu.set(cpu, {
+          cpu,
+          pid: ev.pid ?? 0,
+          tid: ev.tid ?? 1,
+          priority: ev.priority ?? 10,
+          state: "RUNNING",
+          startUs: ev.timeUs,
+          endUs: ev.timeUs,
+        });
+      } else if (ev.eventName === "THPRIORITY") {
+        markers.push({
+          timeUs: ev.timeUs,
+          cpu,
+          tag: "THPRIORITY",
+          seq: ev.seq,
+          measuredUs: ev.measuredUs,
+        });
+        spans.push({
+          cpu,
+          pid: ev.pid ?? 0,
+          tid: ev.tid ?? 1,
+          priority: ev.priority ?? 30,
+          state: "PRIORITY_BOOST",
+          startUs: ev.timeUs,
+          endUs: Number((ev.timeUs + defaultDur).toFixed(2)),
+        });
+      } else if (ev.eventName === "THREADY") {
+        const prev = activeByCpu.get(cpu);
+        if (prev && prev.pid === (ev.pid ?? 0)) {
+          const endUs =
+            ev.timeUs > prev.startUs && ev.timeUs - prev.startUs <= 5000
+              ? ev.timeUs
+              : Number((prev.startUs + defaultDur).toFixed(2));
+          spans.push({ ...prev, endUs: Number(endUs.toFixed(2)) });
+          activeByCpu.delete(cpu);
+        }
+        spans.push({
+          cpu,
+          pid: ev.pid ?? 0,
+          tid: ev.tid ?? 1,
+          priority: ev.priority ?? 10,
+          state: "READY",
+          startUs: ev.timeUs,
+          endUs: Number((ev.timeUs + defaultDur * 0.6).toFixed(2)),
+        });
+      }
+    } else if (
+      ev.eventClass === "COMM" &&
+      (ev.eventName === "SND_MESSAGE" ||
+        ev.eventName === "REPLY_MESSAGE" ||
+        ev.eventName === "SND_PULSE" ||
+        ev.eventName === "SND_PULSE_EXE")
+    ) {
+      const prev = activeByCpu.get(cpu);
+      if (prev && ev.timeUs > prev.startUs) {
+        const endUs =
+          ev.timeUs - prev.startUs <= 5000
+            ? ev.timeUs
+            : Number((prev.startUs + defaultDur).toFixed(2));
+        spans.push({ ...prev, endUs: Number(endUs.toFixed(2)) });
+        activeByCpu.delete(cpu);
+      }
+      const state =
+        ev.eventName === "SND_MESSAGE"
+          ? "IPC_SEND"
+          : ev.eventName === "REPLY_MESSAGE"
+          ? "IPC_REPLY"
+          : "PULSE";
+      spans.push({
+        cpu,
+        pid: ev.pid ?? 0,
+        tid: ev.tid ?? 1,
+        priority: ev.priority ?? (state === "PULSE" ? 40 : 30),
+        state,
+        startUs: ev.timeUs,
+        endUs: Number((ev.timeUs + defaultDur).toFixed(2)),
+      });
+      if (state === "PULSE") {
+        markers.push({
+          timeUs: ev.timeUs,
+          cpu,
+          tag: "SND_PULSE",
+          seq: ev.seq,
+          measuredUs: ev.measuredUs,
+        });
+      }
+    }
+
+    if (ev.vernierTag) {
+      markers.push({
+        timeUs: ev.timeUs,
+        cpu,
+        tag: ev.vernierTag,
+        seq: ev.seq,
+        measuredUs: ev.measuredUs,
+      });
+      const isFaultTag =
+        ev.vernierTag.startsWith("FAILOVER_") ||
+        ev.vernierTag === "COURSE_DRIFT" ||
+        ev.vernierTag === "PRIMARY_KILLED" ||
+        ev.vernierTag === "FAULT_ARMED";
+      const dur = ev.measuredUs && ev.measuredUs > 0 ? Math.min(ev.measuredUs, 500) : defaultDur;
+      spans.push({
+        cpu,
+        pid: ev.pid ?? 0,
+        tid: ev.tid ?? 1,
+        priority: ev.priority ?? (ev.vernierTag.startsWith("FAILOVER_") ? 40 : 30),
+        state: isFaultTag ? "FAULT" : "RUNNING",
+        startUs: ev.timeUs,
+        endUs: Number((ev.timeUs + dur).toFixed(2)),
+      });
+    }
+  }
+
+  for (const prev of activeByCpu.values()) {
+    const endUs = Math.min(
+      Math.max(tMaxUs, prev.startUs + defaultDur),
+      prev.startUs + Math.max(defaultDur, 25)
+    );
+    spans.push({ ...prev, endUs: Number(endUs.toFixed(2)) });
+  }
+
+  spans.sort((a, b) => a.startUs - b.startUs);
+  for (const sp of spans) {
+    if (sp.endUs > tMaxUs) tMaxUs = sp.endUs;
+  }
+
+  return {
+    cpus,
+    tMinUs,
+    tMaxUs: Number(tMaxUs.toFixed(2)),
+    spans: spans.slice(0, 400),
+    markers: markers.slice(0, 250),
+  };
+}
+
+/**
+ * Build an IPC message-passing & pulse directed graph from parsed trace events.
+ */
+export function buildIpcGraph(events) {
+  if (!Array.isArray(events) || events.length === 0) {
+    return { nodes: [], edges: [] };
+  }
+
+  const sorted = [...events].sort((a, b) => a.timeUs - b.timeUs);
+  const nodeMap = new Map();
+
+  const ensureNode = (pid, ev = null) => {
+    const id = `pid:${pid}`;
+    let node = nodeMap.get(id);
+    if (!node) {
+      node = {
+        id,
+        pid,
+        label: `proc:${pid}`,
+        role: "system",
+        priority: ev?.priority ?? null,
+        events: 0,
+      };
+      nodeMap.set(id, node);
+    }
+    node.events += 1;
+    if (ev?.priority !== null && ev?.priority !== undefined) {
+      node.priority = node.priority === null ? ev.priority : Math.max(node.priority, ev.priority);
+    }
+    if (ev?.vernierTag) {
+      if (ev.vernierTag.startsWith("FAILOVER_")) {
+        node.role = "backup";
+        node.label = "backup_watchdog";
+      } else if (ev.vernierTag.startsWith("COURSE_") || ev.vernierTag === "SENTINEL_BOOT") {
+        node.role = "primary";
+        node.label = "sentinel_resmgr";
+      } else if (ev.vernierTag.startsWith("PHOENIX_")) {
+        node.role = "supervisor";
+        node.label = "phoenix_supervisor";
+      }
+    } else if (ev?.eventName === "SND_PULSE" && (ev.priority ?? 0) >= 40 && node.role === "system") {
+      node.role = "backup";
+      node.label = "backup_watchdog";
+    }
+    return node;
+  };
+
+  // Pre-pass to infer roles & register all PIDs
+  for (const ev of sorted) {
+    if (ev.pid !== null && ev.pid !== undefined) {
+      ensureNode(ev.pid, ev);
+    }
+  }
+
+  const edgeMap = new Map();
+  const getEdge = (from, to) => {
+    const key = `${from}->${to}`;
+    let edge = edgeMap.get(key);
+    if (!edge) {
+      edge = { from, to, count: 0, rtts: [], pulses: 0 };
+      edgeMap.set(key, edge);
+    }
+    return edge;
+  };
+
+  const pendingSends = [];
+  let lastPid = null;
+
+  for (const ev of sorted) {
+    if (ev.eventClass !== "COMM" || ev.pid === null || ev.pid === undefined) continue;
+    const curId = `pid:${ev.pid}`;
+
+    if (ev.eventName === "SND_MESSAGE") {
+      pendingSends.push({ from: curId, pid: ev.pid, timeUs: ev.timeUs });
+      if (pendingSends.length > 64) pendingSends.shift();
+      lastPid = ev.pid;
+    } else if (ev.eventName === "REPLY_MESSAGE") {
+      if (pendingSends.length > 0) {
+        let matchIdx = pendingSends.findIndex((s) => s.pid !== ev.pid);
+        if (matchIdx === -1) matchIdx = 0;
+        const [send] = pendingSends.splice(matchIdx, 1);
+        const rtt = Number((ev.timeUs - send.timeUs).toFixed(2));
+        if (rtt >= 0 && rtt < 50000) {
+          const edge = getEdge(send.from, curId);
+          edge.count += 1;
+          edge.rtts.push(rtt);
+        }
+      }
+      lastPid = ev.pid;
+    } else if (ev.eventName === "SND_PULSE" || ev.eventName === "SND_PULSE_EXE") {
+      let targetId = null;
+      for (const n of nodeMap.values()) {
+        if (n.role === "primary" && n.id !== curId) {
+          targetId = n.id;
+          break;
+        }
+      }
+      if (!targetId && lastPid !== null && lastPid !== ev.pid) {
+        targetId = `pid:${lastPid}`;
+      }
+      if (!targetId) {
+        targetId = "kernel:pulse";
+        if (!nodeMap.has(targetId)) {
+          nodeMap.set(targetId, {
+            id: targetId,
+            pid: 0,
+            label: "QNX Kernel Pulse",
+            role: "system",
+            priority: 40,
+            events: 0,
+          });
+        }
+        nodeMap.get(targetId).events += 1;
+      }
+      const edge = getEdge(curId, targetId);
+      edge.pulses += 1;
+    }
+  }
+
+  const edges = [...edgeMap.values()].map((e) => {
+    const rtts = [...e.rtts].sort((a, b) => a - b);
+    const p50Us = rtts.length
+      ? Number(rtts[Math.floor(rtts.length * 0.5)].toFixed(2))
+      : 0;
+    return {
+      from: e.from,
+      to: e.to,
+      count: e.count,
+      p50Us,
+      pulses: e.pulses,
+    };
+  });
+
+  return {
+    nodes: [...nodeMap.values()],
+    edges,
+  };
+}
+
+/**
  * Audit a full QNX `traceprinter` capture and return independent verification proof.
  */
 export function auditQnxTrace(traceText, options = {}) {
@@ -162,7 +480,13 @@ export function auditQnxTrace(traceText, options = {}) {
       if (ev.measuredUs !== null && ev.vernierTag === "COURSE_OK") {
         handlerLatenciesUs.push(ev.measuredUs);
       }
-      if (ev.vernierTag.startsWith("FAILOVER_") || ev.vernierTag === "COURSE_DRIFT" || ev.vernierTag === "PRIMARY_KILLED") {
+      if (
+        ev.vernierTag.startsWith("FAILOVER_") ||
+        ev.vernierTag === "COURSE_DRIFT" ||
+        ev.vernierTag === "PRIMARY_KILLED" ||
+        ev.vernierTag === "PHOENIX_RESPAWN" ||
+        ev.vernierTag === "PHOENIX_RELOCK"
+      ) {
         anomalies.push({
           type: ev.vernierTag,
           timeUs: ev.timeUs,
@@ -192,6 +516,9 @@ export function auditQnxTrace(traceText, options = {}) {
   else if (hasCatch) verdict = "FAILOVER_VERIFIED";
   else if (slaBreaches > 0) verdict = "UNCAUGHT_SLA_BREACH";
 
+  const swimlane = buildSwimlane(events);
+  const ipcGraph = buildIpcGraph(events);
+
   return {
     verdict,
     eventCount: events.length,
@@ -207,6 +534,8 @@ export function auditQnxTrace(traceText, options = {}) {
     priorityBoosts,
     maxPrioritySeen,
     anomalies,
+    swimlane,
+    ipcGraph,
     events: events.slice(0, 200),
   };
 }

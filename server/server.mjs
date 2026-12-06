@@ -7,9 +7,11 @@
  * - Audits uploaded QNX `traceprinter` captures (/api/trace/ingest)
  */
 
+import { execFile } from "node:child_process";
 import dgram from "node:dgram";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -54,7 +56,61 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = true } = {}) {
+function findQnxSdpDir() {
+  const home = os.homedir();
+  const candidates = [
+    process.env.QNX_SDP_DIR,
+    path.join(home, "qnx", "qnx800"),
+    path.join(home, "qnx800"),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "qnxsdp-env.sh")) || fs.existsSync(path.join(dir, "host/linux/x86_64"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+function decodeKevWithDocker(capDir, qnxSdpDir) {
+  const home = os.homedir();
+  const txtPath = path.join(capDir, "vernier_live.trace.txt");
+  const args = [
+    "run",
+    "--rm",
+    "--platform",
+    "linux/amd64",
+    "--hostname",
+    "vernier-qnx-host",
+    "--mac-address",
+    "02:42:ac:11:00:80",
+    "-v",
+    `${path.join(home, ".qnx")}:/root/.qnx`,
+    "-v",
+    `${qnxSdpDir}:/root/qnx800:ro`,
+    "-v",
+    `${capDir}:/captures`,
+    "vernier-qnx-sdp8",
+    "bash",
+    "-lc",
+    "source /root/qnx800/qnxsdp-env.sh && traceprinter -f /captures/vernier_live.kev > /captures/vernier_live.trace.txt",
+  ];
+  return new Promise((resolve, reject) => {
+    execFile("docker", args, { timeout: 30000, maxBuffer: 32 * 1024 * 1024 }, (err) => {
+      if (err) return reject(err);
+      if (!fs.existsSync(txtPath)) {
+        return reject(new Error("traceprinter did not produce vernier_live.trace.txt"));
+      }
+      resolve(fs.readFileSync(txtPath, "utf8"));
+    });
+  });
+}
+
+export function createVernierServer({
+  port = 4800,
+  udpPort = 48001,
+  linuxUdpPort = 48003,
+  enableUdp = true,
+} = {}) {
   const engine = new VernierEngine();
   const sseClients = new Set();
 
@@ -86,6 +142,7 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
   }, 50);
 
   let udpSock = null;
+  let linuxUdpSock = null;
   if (enableUdp) {
     udpSock = dgram.createSocket("udp4");
     udpSock.on("message", (buf) => {
@@ -103,6 +160,20 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
       // Non-fatal if port is unavailable in restricted sandboxes
     });
     udpSock.bind(udpPort, "127.0.0.1");
+
+    linuxUdpSock = dgram.createSocket("udp4");
+    linuxUdpSock.on("message", (buf) => {
+      try {
+        const packet = JSON.parse(buf.toString("utf8").trim());
+        engine.ingestLinuxUdpPacket(packet);
+      } catch {
+        // Ignore malformed UDP datagrams
+      }
+    });
+    linuxUdpSock.on("error", () => {
+      // Non-fatal if port is unavailable in restricted sandboxes
+    });
+    linuxUdpSock.bind(linuxUdpPort);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -135,12 +206,18 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
         } else {
           return sendJson(res, 400, { error: "Missing fault or action" });
         }
-        // Forward fault command over UDP :48002 to live QNX 8.0 QEMU target when in live_qemu mode
-        if (udpSock && engine.mode === "live_qemu") {
+        // Forward fault commands over UDP :48002 (QNX QEMU) and :48004 (Linux CFS baseline)
+        if (udpSock) {
           const cmd = body.action === "reset"
             ? "reset"
             : `${body.fault} ${body.active ? "on" : "off"}`;
-          udpSock.send(Buffer.from(cmd, "utf8"), 48002, "127.0.0.1");
+          const buf = Buffer.from(cmd, "utf8");
+          if (engine.mode === "live_qemu") {
+            udpSock.send(buf, 48002, "127.0.0.1");
+          }
+          if (body.action === "reset" || body.fault === "cpu") {
+            udpSock.send(buf, 48004, "127.0.0.1");
+          }
         }
         const snap = engine.getSnapshot();
         broadcast("state", snap);
@@ -171,7 +248,31 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
       fs.mkdirSync(capDir, { recursive: true });
       const outPath = path.join(capDir, "vernier_live.kev");
       fs.writeFileSync(outPath, raw);
-      return sendJson(res, 200, { saved: outPath, bytes: raw.length });
+
+      const qnxSdpDir = findQnxSdpDir();
+      if (qnxSdpDir) {
+        try {
+          const traceText = await decodeKevWithDocker(capDir, qnxSdpDir);
+          lastAudit = auditQnxTrace(traceText);
+          broadcast("audit", lastAudit);
+          return sendJson(res, 200, {
+            saved: outPath,
+            bytes: raw.length,
+            decoded: true,
+            ...lastAudit,
+            audit: lastAudit,
+          });
+        } catch (err) {
+          return sendJson(res, 200, {
+            saved: outPath,
+            bytes: raw.length,
+            decoded: false,
+            error: err?.message || "Docker traceprinter decode failed",
+          });
+        }
+      }
+
+      return sendJson(res, 200, { saved: outPath, bytes: raw.length, decoded: false });
     }
 
     if (req.method === "POST" && url.pathname === "/api/trace/ingest") {
@@ -218,6 +319,13 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
         // ignore
       }
     }
+    if (linuxUdpSock) {
+      try {
+        linuxUdpSock.close();
+      } catch {
+        // ignore
+      }
+    }
     return new Promise((resolve) => server.close(resolve));
   };
 
@@ -225,6 +333,10 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
     server,
     engine,
     close,
+    getUdpAddresses: () => ({
+      qnx: udpSock ? udpSock.address() : null,
+      linux: linuxUdpSock ? linuxUdpSock.address() : null,
+    }),
     listen: () =>
       new Promise((resolve) => {
         server.listen(port, "127.0.0.1", () => {
@@ -241,5 +353,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   instance.listen().then((boundPort) => {
     console.log(`[VERNIER] Flight Recorder running at http://127.0.0.1:${boundPort}`);
     console.log(`[VERNIER] Listening for live QNX 8.0 UDP telemetry on 127.0.0.1:48001`);
+    console.log(`[VERNIER] Listening for Linux CFS baseline UDP telemetry on 0.0.0.0:48003`);
   });
 }

@@ -29,6 +29,14 @@
 #define VERNIER_DEFAULT_HOST_IP   "10.0.2.2"
 #define VERNIER_TELEMETRY_PORT    48001
 
+/* SCHED_FIFO real-time priority hierarchy */
+#define VERNIER_PRIMARY_PRIO      30
+#define VERNIER_BACKUP_PRIO       40
+#define VERNIER_PHOENIX_PRIO      45
+
+/* Abrupt exit code emitted on KILL PRIMARY to trigger Phoenix supervisor respawn */
+#define VERNIER_KILL_EXIT_CODE    99
+
 /* Message subtypes for /dev/sentinel IPC */
 typedef enum {
     VERNIER_MSG_COURSE_CHECK = VERNIER_MSG_BASE + 1,

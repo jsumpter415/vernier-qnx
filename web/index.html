@@ -112,14 +112,31 @@
       </section>
     </aside>
 
-    <!-- CENTER MAIN GRATICULE: Phosphor Storage Oscilloscope -->
-    <main class="scope-bay" aria-label="Phosphor Oscilloscope Graticule">
+    <!-- CENTER MAIN GRATICULE: Phosphor Storage Oscilloscope & Multi-Core Swimlane -->
+    <main class="scope-bay" aria-label="Phosphor Oscilloscope and Swimlane Graticule">
       <div class="scope-bezel-top">
-        <div class="channel-legend">
+        <div class="graticule-mode-well" role="group" aria-label="Graticule analyzer mode">
+          <button id="btn-view-scope" type="button" class="bezel-btn bezel-btn--compact" aria-pressed="true">
+            SCOPE
+          </button>
+          <button id="btn-view-swimlane" type="button" class="bezel-btn bezel-btn--compact" aria-pressed="false">
+            SWIMLANE
+          </button>
+        </div>
+
+        <div id="legend-scope" class="channel-legend">
           <span class="ch-tag"><span class="ch-swatch ch-swatch--ch1"></span>CH1 · Primary MsgSend/Reply (µs)</span>
           <span class="ch-tag"><span class="ch-swatch ch-swatch--ch2"></span>CH2 · Backup Peer RTT &amp; Pulse</span>
           <span class="ch-tag"><span class="ch-swatch ch-swatch--ch3"></span>CH3 · QNX Priority Rail (10–40)</span>
+          <span id="legend-ch4" class="ch-tag ch-tag--linux" hidden><span class="ch-swatch ch-swatch--ch4"></span>CH4 · Linux CFS Baseline (µs)</span>
         </div>
+
+        <div id="legend-swimlane" class="channel-legend" hidden>
+          <span class="ch-tag"><span class="ch-swatch ch-swatch--ch1"></span>CPU0/CPU1 · High-Prio / IPC</span>
+          <span class="ch-tag"><span class="ch-swatch ch-swatch--ch2"></span>Pulse / Boost / Fault Marker</span>
+          <span class="ch-tag"><span class="ch-swatch ch-swatch--ch3"></span>System / Ready Thread Span</span>
+        </div>
+
         <span id="cursor-hint" class="clock-readout">SCRUB GRATICULE FOR Δt VERNIER CURSOR</span>
       </div>
 
@@ -130,29 +147,43 @@
           tabindex="0"
           aria-label="Real-time QNX 8.0 microsecond oscilloscope. Use left and right arrow keys to scrub the vernier cursor."
         ></canvas>
+        <canvas
+          id="swimlane-canvas"
+          class="scope-canvas"
+          tabindex="0"
+          hidden
+          aria-label="Multi-core QNX 8.0 .kev thread swimlane and IPC message-passing graph. Use left and right arrow keys to scrub timestamp."
+        ></canvas>
       </div>
 
       <div class="scope-bezel-bottom">
         <div class="vernier-readout">
           <div class="readout-cell">
-            <span class="readout-key">Vernier Δt</span>
+            <span id="key-cell-1" class="readout-key">Vernier Δt</span>
             <span id="val-rtt" class="readout-val">0.00 µs</span>
           </div>
           <div class="readout-cell">
-            <span class="readout-key">Course Drift</span>
+            <span id="key-cell-2" class="readout-key">Course Drift</span>
             <span id="val-drift" class="readout-val">0.0000 rad</span>
           </div>
           <div class="readout-cell">
-            <span class="readout-key">QNX Priority</span>
+            <span id="key-cell-3" class="readout-key">QNX Priority</span>
             <span id="val-prio" class="readout-val">PRIO 30</span>
           </div>
           <div class="readout-cell">
-            <span class="readout-key">Peak / SLA</span>
+            <span id="key-cell-4" class="readout-key">Peak / SLA</span>
             <span id="val-peak" class="readout-val">0.0 / 250 µs</span>
+          </div>
+          <div id="cell-linux" class="readout-cell" hidden>
+            <span class="readout-key">Linux CFS (CH4)</span>
+            <span id="val-linux" class="readout-val">0.0 µs</span>
           </div>
         </div>
 
         <div class="scope-actions">
+          <button id="btn-compare-linux" type="button" class="bezel-btn bezel-btn--amber" aria-pressed="false">
+            Compare Linux
+          </button>
           <button id="btn-freeze" type="button" class="bezel-btn" aria-pressed="false">
             Freeze Sweep
           </button>
@@ -198,6 +229,25 @@
           <span id="audit-metrics" class="clock-readout">p50: — · p99: — · Pulses: 0</span>
         </div>
 
+        <div
+          id="trace-dropwell"
+          class="trace-dropwell"
+          data-dragover="false"
+          aria-label="Upload QNX .kev or traceprinter .txt capture"
+        >
+          <span class="dropwell-title">DROP .KEV OR .TRACE.TXT CAPTURE</span>
+          <span id="dropwell-status" class="clock-readout">POST /api/trace/kev · /api/trace/ingest</span>
+          <input
+            id="trace-file-input"
+            class="sr-only"
+            type="file"
+            accept=".kev,.txt,.trace"
+          />
+          <button id="btn-pick-trace" type="button" class="bezel-btn">
+            Select Trace File
+          </button>
+        </div>
+
         <h2 class="shelf-heading">
           <span>Microkernel Event Ledger</span>
           <span>LIVE</span>
@@ -207,8 +257,8 @@
 
       <section id="sheet-lab" class="folio-sheet" role="tabpanel" aria-labelledby="tab-lab" hidden>
         <h2 class="shelf-heading">
-          <span>QNX Everywhere Codelab</span>
-          <span id="lab-progress">0 / 5</span>
+          <span>QNX Everywhere Masterclass</span>
+          <span id="lab-progress">0 / 7</span>
         </h2>
         <div id="codelab-container"></div>
       </section>

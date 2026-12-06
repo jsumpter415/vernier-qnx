@@ -15,7 +15,7 @@ LDFLAGS = -lm -lsocket
 
 all: qnx
 
-qnx: $(BUILD_DIR)/sentinel_resmgr $(BUILD_DIR)/backup_watchdog $(BUILD_DIR)/vernier-fault
+qnx: $(BUILD_DIR)/sentinel_resmgr $(BUILD_DIR)/backup_watchdog $(BUILD_DIR)/phoenix_supervisor $(BUILD_DIR)/vernier-fault
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -24,6 +24,9 @@ $(BUILD_DIR)/sentinel_resmgr: src/sentinel_resmgr.c include/vernier_proto.h | $(
 	$(QCC) $(QNX_TARGET_FLAGS) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD_DIR)/backup_watchdog: src/backup_watchdog.c include/vernier_proto.h | $(BUILD_DIR)
+	$(QCC) $(QNX_TARGET_FLAGS) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+$(BUILD_DIR)/phoenix_supervisor: src/phoenix_supervisor.c include/vernier_proto.h | $(BUILD_DIR)
 	$(QCC) $(QNX_TARGET_FLAGS) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD_DIR)/vernier-fault: src/fault_injector.c include/vernier_proto.h | $(BUILD_DIR)

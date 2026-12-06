@@ -24,7 +24,10 @@ export class VernierEngine {
     this.latchReason = null;
     this.latchCatchUs = null;
     this.lastLivePacketAt = 0;
+    this.lastLinuxPacketAt = 0;
     this.lastPrimaryHandlerUs = 12.0;
+    this.lastLinuxRttUs = 35.0;
+    this.lastRecoveryUs = null;
 
     this.history = [];
     this.maxHistory = 240;
@@ -78,8 +81,51 @@ export class VernierEngine {
     this._pushLog("RESET", "Watchdog latch cleared; /dev/sentinel restored to nominal lock", 0, 40, "NOMINAL");
   }
 
+  ingestLinuxUdpPacket(packet) {
+    if (!packet || packet.layer !== "linux_baseline") return null;
+    if (typeof packet.rtt_us === "number" && Number.isFinite(packet.rtt_us)) {
+      this.lastLinuxRttUs = Number(packet.rtt_us.toFixed(2));
+      this.lastLinuxPacketAt = Date.now();
+      return this.lastLinuxRttUs;
+    }
+    return null;
+  }
+
   ingestLiveUdpPacket(packet) {
+    if (!packet || typeof packet !== "object") return null;
+
+    if (packet.layer === "linux_baseline") {
+      this.ingestLinuxUdpPacket(packet);
+      return null;
+    }
+
     this.lastLivePacketAt = Date.now();
+
+    if (packet.layer === "phoenix") {
+      const recoveryUs =
+        typeof packet.recovery_us === "number"
+          ? packet.recovery_us
+          : typeof packet.respawn_us === "number"
+          ? packet.respawn_us
+          : typeof packet.respawn_ms === "number"
+          ? packet.respawn_ms * 1000
+          : null;
+      if (recoveryUs !== null && Number.isFinite(recoveryUs)) {
+        this.lastRecoveryUs = Number(recoveryUs.toFixed(2));
+      }
+      const evLabel = packet.event || "respawn";
+      const recStr =
+        this.lastRecoveryUs !== null ? ` in ${(this.lastRecoveryUs / 1000).toFixed(2)}ms (${this.lastRecoveryUs}µs)` : "";
+      this._pushLog(
+        "PHOENIX",
+        `Phoenix Supervisor ${evLabel}: /dev/sentinel respawned${recStr}`,
+        this.lastRecoveryUs ?? 0,
+        45,
+        "NOMINAL"
+      );
+      return null;
+    }
+
     if (this.mode !== "live_qemu") return null;
 
     // Buffer primary handler timing; emit unified frame on backup peer reply to prevent CH2 sawtooth
@@ -95,6 +141,17 @@ export class VernierEngine {
     const rttUs = Number(packet.rtt_us ?? 24);
     const drift = Number(packet.drift ?? 0);
     const verdict = packet.verdict || "NOMINAL";
+
+    if (typeof packet.recovery_us === "number" && packet.recovery_us > 0) {
+      this.lastRecoveryUs = Number(packet.recovery_us.toFixed(2));
+      this._pushLog(
+        "PHOENIX",
+        `Backup peer relocked /dev/sentinel in ${this.lastRecoveryUs}µs`,
+        this.lastRecoveryUs,
+        40,
+        "NOMINAL"
+      );
+    }
 
     if (verdict !== "NOMINAL") {
       this.latched = true;
@@ -112,6 +169,7 @@ export class VernierEngine {
       seq,
       primaryUs: this.lastPrimaryHandlerUs,
       backupRttUs: Number(rttUs.toFixed(2)),
+      linuxRttUs: this.lastLinuxRttUs,
       drift: Number(drift.toFixed(5)),
       activePriority: Number(packet.priority ?? (this.latched ? 40 : 30)),
       cpuLoadPct: this.faults.cpu ? 94 : 14,
@@ -136,6 +194,7 @@ export class VernierEngine {
 
     let primaryUs = 16.5 + jitter;
     let backupRttUs = 24.0 + jitter * 1.3;
+    let linuxRttUs = 32.0 + jitter * 1.4; // ~35µs nominal Linux CFS baseline
     let drift = Math.abs(Math.sin(this.seq * 0.19)) * 0.004;
     let activePriority = 30;
     let cpuLoadPct = 11 + Math.round(jitter * 1.4);
@@ -147,6 +206,10 @@ export class VernierEngine {
       cpuLoadPct = 96;
       primaryUs += 14.2 + jitter * 0.8;
       backupRttUs += 19.5 + jitter;
+      // Linux CFS/EEVDF experiences 800-4500µs scheduling jitter spikes under CPU starvation
+      const cfsWave = Math.abs(Math.sin(this.seq * 0.93) * Math.cos(this.seq * 0.37));
+      const cfsBurst = this.seq % 3 === 0 ? 1850 + cfsWave * 2450 : 840 + cfsWave * 1620;
+      linuxRttUs = Math.min(4500, Math.max(800, cfsBurst + jitter * 35));
     }
 
     if (this.faults.prio) {
@@ -203,6 +266,7 @@ export class VernierEngine {
       seq: this.seq,
       primaryUs: Number(primaryUs.toFixed(2)),
       backupRttUs: Number(backupRttUs.toFixed(2)),
+      linuxRttUs: Number(linuxRttUs.toFixed(2)),
       drift: Number(drift.toFixed(5)),
       activePriority,
       cpuLoadPct,
@@ -235,6 +299,7 @@ export class VernierEngine {
       latched: this.latched,
       latchReason: this.latchReason,
       latchCatchUs: this.latchCatchUs,
+      lastRecoveryUs: this.lastRecoveryUs,
       slaLimitUs: SLA_DEADLINE_US,
       driftLimit: DRIFT_LIMIT,
       integrity: {
@@ -273,6 +338,9 @@ export class VernierEngine {
     const rtts = this.history.map((h) => h.backupRttUs).filter((n) => n > 0);
     const maxUs = rtts.length ? Math.max(...rtts) : 0;
     const avgUs = rtts.length ? rtts.reduce((a, b) => a + b, 0) / rtts.length : 0;
+    const linuxRtts = this.history.map((h) => h.linuxRttUs).filter((n) => typeof n === "number" && n > 0);
+    const linuxMaxUs = linuxRtts.length ? Math.max(...linuxRtts) : 0;
+    const linuxAvgUs = linuxRtts.length ? linuxRtts.reduce((a, b) => a + b, 0) / linuxRtts.length : 0;
 
     return {
       mode: this.mode,
@@ -281,10 +349,14 @@ export class VernierEngine {
       latched: this.latched,
       latchReason: this.latchReason,
       latchCatchUs: this.latchCatchUs,
+      lastRecoveryUs: this.lastRecoveryUs,
       liveConnected: Date.now() - this.lastLivePacketAt < 2000,
+      linuxConnected: Date.now() - this.lastLinuxPacketAt < 2000,
       stats: {
         avgUs: Number(avgUs.toFixed(2)),
         maxUs: Number(maxUs.toFixed(2)),
+        linuxAvgUs: Number(linuxAvgUs.toFixed(2)),
+        linuxMaxUs: Number(linuxMaxUs.toFixed(2)),
         slaLimitUs: SLA_DEADLINE_US,
         samples: this.history.length,
       },

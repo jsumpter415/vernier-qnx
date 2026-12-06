@@ -9,6 +9,7 @@
  *   - SCHED_FIFO real-time scheduling + PTHREAD_PRIO_INHERIT mutexes
  */
 
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -25,6 +26,7 @@
 #include <sys/dispatch.h>
 #include <sys/iofunc.h>
 #include <sys/neutrino.h>
+#include <sys/procmgr.h>
 #include <sys/syspage.h>
 #include <sys/trace.h>
 #endif
@@ -41,6 +43,10 @@ static int         g_udp_sock       = -1;
 static struct sockaddr_in g_host_addr;
 
 static pthread_mutex_t g_shared_bus_lock;
+static pthread_mutex_t g_telemetry_lock = PTHREAD_MUTEX_INITIALIZER;
+static double          g_last_handler_us = 0.0;
+static double          g_last_drift      = 0.0;
+static uint32_t        g_active_priority = VERNIER_PRIMARY_PRIO;
 static volatile uint64_t g_hog_sink = 0;
 
 static inline uint64_t now_cycles(void) {
@@ -115,6 +121,45 @@ static void *cpu_starvation_worker(void *arg) {
     return NULL;
 }
 
+/* Parse and apply a text fault command ("drift on", "cpu off", "prio on", "kill on", "reset").
+ * Shared by both UDP :48002 control and POSIX io_write on /dev/sentinel. */
+static int apply_fault_command(const char *raw_cmd, int *should_kill) {
+    if (should_kill) *should_kill = 0;
+    if (!raw_cmd) return 0;
+
+    const char *p = raw_cmd;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '\0') return 0;
+
+    if (strncmp(p, "reset", 5) == 0) {
+        atomic_store(&g_fault_mask, FAULT_NONE);
+        atomic_fetch_add(&g_reset_epoch, 1);
+        emit_trace_marker("RESET_LATCH", atomic_load(&g_seq), 0.0);
+        return 1;
+    }
+
+    uint32_t mask = FAULT_NONE;
+    if (strncmp(p, "cpu", 3) == 0)        mask = FAULT_CPU_STARVATION;
+    else if (strncmp(p, "prio", 4) == 0)  mask = FAULT_PRIORITY_INVERSION;
+    else if (strncmp(p, "drift", 5) == 0) mask = FAULT_COURSE_DRIFT;
+    else if (strncmp(p, "kill", 4) == 0)  mask = FAULT_KILL_PRIMARY;
+    if (mask == FAULT_NONE) return 0;
+
+    int enable = (strstr(p, "off") == NULL);
+    if (enable) {
+        atomic_fetch_or(&g_fault_mask, mask);
+        emit_trace_marker("FAULT_ARMED", mask, 0.0);
+        if (mask & FAULT_KILL_PRIMARY) {
+            emit_trace_marker("PRIMARY_KILLED", atomic_load(&g_seq), 0.0);
+            if (should_kill) *should_kill = 1;
+        }
+    } else {
+        atomic_fetch_and(&g_fault_mask, ~mask);
+        emit_trace_marker("FAULT_CLEARED", mask, 0.0);
+    }
+    return 1;
+}
+
 /* UDP fault-control listener (:48002) so VERNIER host UI switches control live QNX 8.0 directly */
 static void *udp_fault_listener(void *arg) {
     (void)arg;
@@ -138,30 +183,10 @@ static void *udp_fault_listener(void *arg) {
         ssize_t n = recv(s, buf, sizeof(buf) - 1, 0);
         if (n <= 0) continue;
         buf[n] = '\0';
-        if (strncmp(buf, "reset", 5) == 0) {
-            atomic_store(&g_fault_mask, FAULT_NONE);
-            atomic_fetch_add(&g_reset_epoch, 1);
-            emit_trace_marker("RESET_LATCH", atomic_load(&g_seq), 0.0);
-        } else {
-            uint32_t mask = FAULT_NONE;
-            if (strncmp(buf, "cpu", 3) == 0)        mask = FAULT_CPU_STARVATION;
-            else if (strncmp(buf, "prio", 4) == 0)  mask = FAULT_PRIORITY_INVERSION;
-            else if (strncmp(buf, "drift", 5) == 0) mask = FAULT_COURSE_DRIFT;
-            else if (strncmp(buf, "kill", 4) == 0)  mask = FAULT_KILL_PRIMARY;
-            if (mask == FAULT_NONE) continue;
-
-            int enable = (strstr(buf, "off") == NULL);
-            if (enable) {
-                atomic_fetch_or(&g_fault_mask, mask);
-                emit_trace_marker("FAULT_ARMED", mask, 0.0);
-                if (mask & FAULT_KILL_PRIMARY) {
-                    emit_trace_marker("PRIMARY_KILLED", atomic_load(&g_seq), 0.0);
-                    _exit(99);
-                }
-            } else {
-                atomic_fetch_and(&g_fault_mask, ~mask);
-                emit_trace_marker("FAULT_CLEARED", mask, 0.0);
-            }
+        int should_kill = 0;
+        apply_fault_command(buf, &should_kill);
+        if (should_kill) {
+            _exit(VERNIER_KILL_EXIT_CODE);
         }
     }
     close(s);
@@ -169,6 +194,93 @@ static void *udp_fault_listener(void *arg) {
 }
 
 #ifdef __QNX__
+/* POSIX io_read handler: `cat /dev/sentinel` prints live JSON telemetry */
+static int io_read_handler(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb) {
+    iofunc_ocb_t *i_ocb = (iofunc_ocb_t *)ocb;
+    int status = iofunc_read_verify(ctp, msg, i_ocb, NULL);
+    if (status != EOK) {
+        return status;
+    }
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) {
+        return ENOSYS;
+    }
+
+    pthread_mutex_lock(&g_telemetry_lock);
+    double handler_us = g_last_handler_us;
+    double drift      = g_last_drift;
+    uint32_t prio     = g_active_priority;
+    pthread_mutex_unlock(&g_telemetry_lock);
+
+    uint32_t seq         = atomic_load(&g_seq);
+    uint32_t fault_mask  = atomic_load(&g_fault_mask);
+    uint32_t reset_epoch = atomic_load(&g_reset_epoch);
+
+    char out[320];
+    int total = snprintf(out, sizeof(out),
+                         "{\"device\":\"%s\",\"seq\":%u,\"handler_us\":%.2f,\"drift\":%.5f,"
+                         "\"priority\":%u,\"fault_mask\":%u,\"reset_epoch\":%u}\n",
+                         VERNIER_DEVICE_PATH, seq, handler_us, drift,
+                         prio, fault_mask, reset_epoch);
+    if (total < 0) {
+        return EIO;
+    }
+    if ((size_t)total >= sizeof(out)) {
+        total = (int)(sizeof(out) - 1);
+    }
+
+    if (i_ocb->offset >= total) {
+        MsgReply(ctp->rcvid, 0, NULL, 0);
+        return _RESMGR_NOREPLY;
+    }
+
+    size_t nleft  = (size_t)total - (size_t)i_ocb->offset;
+    size_t nbytes = (msg->i.nbytes < nleft) ? msg->i.nbytes : nleft;
+
+    MsgReply(ctp->rcvid, (int)nbytes, out + i_ocb->offset, nbytes);
+    i_ocb->offset += (off_t)nbytes;
+    if (nbytes > 0) {
+        i_ocb->attr->flags |= IOFUNC_ATTR_ATIME;
+    }
+    return _RESMGR_NOREPLY;
+}
+
+/* POSIX io_write handler: `echo "drift on" > /dev/sentinel` etc. injects faults natively */
+static int io_write_handler(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
+    iofunc_ocb_t *i_ocb = (iofunc_ocb_t *)ocb;
+    int status = iofunc_write_verify(ctp, msg, i_ocb, NULL);
+    if (status != EOK) {
+        return status;
+    }
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) {
+        return ENOSYS;
+    }
+
+    size_t nbytes = msg->i.nbytes;
+    char buf[128];
+    size_t to_read = (nbytes < sizeof(buf) - 1) ? nbytes : (sizeof(buf) - 1);
+    if (to_read > 0) {
+        ssize_t r = resmgr_msgread(ctp, buf, to_read, sizeof(msg->i));
+        if (r < 0) {
+            return errno;
+        }
+        buf[r] = '\0';
+    } else {
+        buf[0] = '\0';
+    }
+
+    int should_kill = 0;
+    apply_fault_command(buf, &should_kill);
+
+    if (nbytes > 0) {
+        i_ocb->attr->flags |= IOFUNC_ATTR_MTIME | IOFUNC_ATTR_CTIME;
+    }
+
+    MsgReply(ctp->rcvid, (int)nbytes, NULL, 0);
+    if (should_kill) {
+        _exit(VERNIER_KILL_EXIT_CODE);
+    }
+    return _RESMGR_NOREPLY;
+}
 static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *ocb) {
     (void)ocb;
     uint16_t subtype = msg->i.subtype;
@@ -233,12 +345,18 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
             .seq                  = req.seq,
             .status               = status,
             .reset_epoch          = atomic_load(&g_reset_epoch),
-            .active_priority      = 30u,
+            .active_priority      = VERNIER_PRIMARY_PRIO,
             .rx_cycles            = rx_cyc,
             .reply_cycles         = reply_cyc,
             .expected_heading_rad = expected_heading,
             .measured_drift       = drift
         };
+
+        pthread_mutex_lock(&g_telemetry_lock);
+        g_last_handler_us = handler_us;
+        g_last_drift      = drift;
+        g_active_priority = rep.active_priority;
+        pthread_mutex_unlock(&g_telemetry_lock);
 
         emit_trace_marker(rep.status == 0 ? "COURSE_OK" : "COURSE_DRIFT", req.seq, handler_us);
 
@@ -308,7 +426,9 @@ int main(int argc, char **argv) {
     static iofunc_attr_t          attr;
 
     iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs, _RESMGR_IO_NFUNCS, &io_funcs);
-    io_funcs.msg = io_msg_handler;
+    io_funcs.read  = io_read_handler;
+    io_funcs.write = io_write_handler;
+    io_funcs.msg   = io_msg_handler;
     iofunc_attr_init(&attr, S_IFNAM | 0666, 0, 0);
 
     int id = resmgr_attach(dpp, &resmgr_attr, VERNIER_DEVICE_PATH,
@@ -316,6 +436,19 @@ int main(int argc, char **argv) {
     if (id == -1) {
         perror("resmgr_attach(/dev/sentinel)");
         return EXIT_FAILURE;
+    }
+
+    /* Least-privilege QNX 8.0 sandboxing: lock out further pathspace mutations
+     * after /dev/sentinel attach while retaining priority & trace abilities. */
+    if (procmgr_ability(0,
+            PROCMGR_ADN_ROOT | PROCMGR_AOP_ALLOW | PROCMGR_AID_PRIORITY,
+            PROCMGR_ADN_ROOT | PROCMGR_AOP_ALLOW | PROCMGR_AID_TRACE,
+            PROCMGR_ADN_ROOT | PROCMGR_AOP_DENY  | PROCMGR_AID_PATHSPACE,
+            PROCMGR_ADN_ROOT | PROCMGR_AOP_LOCK  | PROCMGR_AID_PATHSPACE,
+            PROCMGR_ADN_NONROOT | PROCMGR_AOP_ALLOW | PROCMGR_AID_PRIORITY,
+            PROCMGR_ADN_NONROOT | PROCMGR_AOP_ALLOW | PROCMGR_AID_TRACE,
+            PROCMGR_AID_EOL) == -1) {
+        fprintf(stderr, "[VERNIER] procmgr_ability warning: %s\n", strerror(errno));
     }
 
     printf("[VERNIER] Primary Resource Manager active at %s (ClockCycles=%llu Hz, host=%s:%d)\n",

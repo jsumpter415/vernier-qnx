@@ -1,10 +1,11 @@
 /**
  * VERNIER Phosphor Storage Oscilloscope Renderer
  *
- * 10x8 etched graticule with 3 synchronized channels:
+ * 10x8 etched graticule with 3 synchronized channels (+ optional CH4 Linux CFS overlay):
  *   CH1 (Phosphor Green): Primary /dev/sentinel handler latency (µs)
  *   CH2 (Master-Caution Amber): Backup Peer RTT & MsgSendPulse failover spikes
  *   CH3 (Etched Silkscreen): QNX SCHED_FIFO priority rail (10..40)
+ *   CH4 (Dashed Silkscreen/Amber): Linux CFS/EEVDF baseline jitter comparison (µs)
  * Plus interactive Vernier Hairline Cursor (mouse/touch + keyboard arrows).
  */
 
@@ -16,6 +17,7 @@ export class ScopeCanvas {
 
     this.frames = [];
     this.frozen = false;
+    this.compareLinux = false;
     this.cursorIndex = null; // null = track latest frame
     this.reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -23,8 +25,16 @@ export class ScopeCanvas {
     this._bindEvents();
   }
 
+  resize() {
+    this._resize();
+    this.render();
+  }
+
   _resize() {
-    const rect = this.canvas.parentElement.getBoundingClientRect();
+    const parent = this.canvas.parentElement;
+    if (!parent) return;
+    const rect = parent.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.width = Math.max(300, Math.floor(rect.width));
     this.height = Math.max(260, Math.floor(rect.height));
@@ -34,10 +44,17 @@ export class ScopeCanvas {
   }
 
   _bindEvents() {
-    window.addEventListener("resize", () => {
-      this._resize();
-      this.render();
-    });
+    const syncSize = () => {
+      if (!this.canvas.hidden) {
+        this._resize();
+        this.render();
+      }
+    };
+    window.addEventListener("resize", syncSize);
+    if (typeof ResizeObserver !== "undefined" && this.canvas.parentElement) {
+      this._ro = new ResizeObserver(syncSize);
+      this._ro.observe(this.canvas.parentElement);
+    }
 
     const pickAtX = (clientX) => {
       if (!this.frames.length) return;
@@ -74,6 +91,12 @@ export class ScopeCanvas {
         this._emitCursor();
       }
     });
+  }
+
+  setCompareLinux(enabled) {
+    this.compareLinux = Boolean(enabled);
+    this.render();
+    this._emitCursor();
   }
 
   setFrozen(frozen) {
@@ -228,6 +251,74 @@ export class ScopeCanvas {
       }
     }
     ctx.restore();
+
+    // CH4: Linux CFS/EEVDF Baseline Jitter Overlay (Dashed Silkscreen + Amber SLA-breach highlights)
+    if (this.compareLinux) {
+      let linuxPeak = 0;
+      let linuxBreaches = 0;
+      ctx.save();
+      ctx.lineWidth = 1.75;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = "#D8E2DC";
+      ctx.beginPath();
+      for (let i = 0; i < count; i++) {
+        const lUs = Number(this.frames[i].linuxRttUs ?? 0);
+        if (lUs > linuxPeak) linuxPeak = lUs;
+        if (lUs > 250) linuxBreaches++;
+        const x = xAt(i);
+        const y = usToY(lUs);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      // Highlight Linux SLA breaches (>250µs) in dashed amber + top-rail clip ticks
+      if (linuxBreaches > 0) {
+        ctx.strokeStyle = "#FF9F1C";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        let inSeg = false;
+        for (let i = 0; i < count; i++) {
+          const lUs = Number(this.frames[i].linuxRttUs ?? 0);
+          const x = xAt(i);
+          const y = usToY(lUs);
+          if (lUs > 250) {
+            if (!inSeg) {
+              ctx.moveTo(x, y);
+              inSeg = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+          } else {
+            inSeg = false;
+          }
+        }
+        ctx.stroke();
+
+        // Clipping ticks when Linux exceeds 320µs graticule ceiling
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#FF9F1C";
+        for (let i = 0; i < count; i += 2) {
+          const lUs = Number(this.frames[i].linuxRttUs ?? 0);
+          if (lUs > maxScaleUs) {
+            const x = xAt(i);
+            ctx.fillRect(x - 1, latTop - 2, 2, 5);
+          }
+        }
+      }
+
+      // In-graticule CH4 peak callout (top-right)
+      ctx.setLineDash([]);
+      ctx.font = '600 11px "JetBrains Mono", monospace';
+      const badge =
+        linuxPeak > 250
+          ? `CH4 LINUX CFS PEAK ${linuxPeak.toFixed(0)}µs (${(linuxPeak / 250).toFixed(1)}× SLA BREACH)`
+          : `CH4 LINUX CFS PEAK ${linuxPeak.toFixed(1)}µs`;
+      const tw = ctx.measureText(badge).width;
+      ctx.fillStyle = linuxPeak > 250 ? "#FF9F1C" : "#D8E2DC";
+      ctx.fillText(badge, padX + plotW - tw - 6, slaY - 5);
+      ctx.restore();
+    }
 
     // CH3: QNX Priority Rail (True horizontal-then-vertical step waveform)
     ctx.save();

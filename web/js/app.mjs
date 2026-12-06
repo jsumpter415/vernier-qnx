@@ -1,8 +1,11 @@
 import { CODELAB_STEPS } from "./codelab-data.mjs";
 import { ScopeCanvas } from "./scope-canvas.mjs";
+import { SwimlaneCanvas } from "./swimlane-canvas.mjs";
 
 const state = {
   mode: "replay",
+  viewMode: "scope", // "scope" | "swimlane"
+  compareLinux: false,
   faults: { cpu: false, prio: false, drift: false, kill: false },
   history: [],
   kernelLog: [],
@@ -15,6 +18,13 @@ const state = {
 const els = {
   btnReplay: document.getElementById("btn-mode-replay"),
   btnLive: document.getElementById("btn-mode-live"),
+  btnViewScope: document.getElementById("btn-view-scope"),
+  btnViewSwimlane: document.getElementById("btn-view-swimlane"),
+  legendScope: document.getElementById("legend-scope"),
+  legendSwimlane: document.getElementById("legend-swimlane"),
+  legendCh4: document.getElementById("legend-ch4"),
+  scopeCanvas: document.getElementById("scope-canvas"),
+  swimlaneCanvas: document.getElementById("swimlane-canvas"),
   clockHz: document.getElementById("clock-hz"),
   annunciator: document.getElementById("annunciator"),
   annunciatorText: document.getElementById("annunciator-text"),
@@ -33,12 +43,19 @@ const els = {
     kill: document.getElementById("sw-kill"),
   },
   btnReset: document.getElementById("btn-reset-latch"),
+  btnCompareLinux: document.getElementById("btn-compare-linux"),
   btnFreeze: document.getElementById("btn-freeze"),
   btnAuditSample: document.getElementById("btn-audit-sample"),
+  keyCell1: document.getElementById("key-cell-1"),
+  keyCell2: document.getElementById("key-cell-2"),
+  keyCell3: document.getElementById("key-cell-3"),
+  keyCell4: document.getElementById("key-cell-4"),
   valRtt: document.getElementById("val-rtt"),
   valDrift: document.getElementById("val-drift"),
   valPrio: document.getElementById("val-prio"),
   valPeak: document.getElementById("val-peak"),
+  cellLinux: document.getElementById("cell-linux"),
+  valLinux: document.getElementById("val-linux"),
   cursorHint: document.getElementById("cursor-hint"),
   tabLog: document.getElementById("tab-log"),
   tabLab: document.getElementById("tab-lab"),
@@ -47,13 +64,17 @@ const els = {
   auditSamples: document.getElementById("audit-samples"),
   auditVerdict: document.getElementById("audit-verdict"),
   auditMetrics: document.getElementById("audit-metrics"),
+  traceDropwell: document.getElementById("trace-dropwell"),
+  dropwellStatus: document.getElementById("dropwell-status"),
+  traceFileInput: document.getElementById("trace-file-input"),
+  btnPickTrace: document.getElementById("btn-pick-trace"),
   ledgerList: document.getElementById("ledger-list"),
   codelabContainer: document.getElementById("codelab-container"),
   labProgress: document.getElementById("lab-progress"),
 };
 
-const scope = new ScopeCanvas(document.getElementById("scope-canvas"), (sample, isPinned) => {
-  if (!sample) return;
+function updateScopeReadouts(sample, isPinned) {
+  if (state.viewMode !== "scope" || !sample) return;
   els.valRtt.textContent = `${sample.backupRttUs.toFixed(2)} µs`;
   els.valRtt.classList.toggle("readout-val--amber", sample.backupRttUs > sample.slaLimitUs || sample.pulseFired);
 
@@ -61,10 +82,92 @@ const scope = new ScopeCanvas(document.getElementById("scope-canvas"), (sample, 
   els.valDrift.classList.toggle("readout-val--amber", sample.drift > sample.driftLimit);
 
   els.valPrio.textContent = `PRIO ${sample.activePriority}`;
+
+  if (state.compareLinux) {
+    const linuxUs = Number(sample.linuxRttUs ?? 0);
+    els.valLinux.textContent = `${linuxUs.toFixed(1)} µs`;
+    els.valLinux.classList.toggle("readout-val--amber", linuxUs > sample.slaLimitUs);
+  }
+
   els.cursorHint.textContent = isPinned
     ? `LOCKED CURSOR · SEQ #${sample.seq} · T=${sample.tUs}µs (ESC TO LIVE)`
     : "SCRUB GRATICULE FOR Δt VERNIER CURSOR";
-});
+}
+
+function updateSwimlaneReadouts(info, isPinned) {
+  if (state.viewMode !== "swimlane") return;
+  if (!info) {
+    els.valRtt.textContent = "—";
+    els.valRtt.classList.remove("readout-val--amber");
+    els.valDrift.textContent = "NO TRACE";
+    els.valDrift.classList.remove("readout-val--amber");
+    els.valPrio.textContent = "0 IPC";
+    els.valPeak.textContent = "STANDBY";
+    els.valPeak.classList.remove("readout-val--amber");
+    els.cursorHint.textContent = "DROP .KEV / .TRACE.TXT OR CLICK AUDIT .KEV TRACE";
+    return;
+  }
+
+  els.valRtt.textContent = `T+${info.tOffsetUs.toFixed(1)} µs`;
+  els.valRtt.classList.toggle("readout-val--amber", Boolean(info.nearestMarker));
+
+  if (info.activeSpans.length) {
+    const top = info.activeSpans[0];
+    els.valDrift.textContent = `CPU${top.cpu} P${top.pid ?? "?"}:T${top.tid ?? "?"} [${top.priority ?? "?"}]`;
+    els.valDrift.classList.toggle("readout-val--amber", top.state === "FAULT" || top.state === "PRIORITY_BOOST");
+  } else if (info.nearestMarker) {
+    els.valDrift.textContent = String(info.nearestMarker.tag || "MARKER");
+    els.valDrift.classList.add("readout-val--amber");
+  } else {
+    els.valDrift.textContent = `${info.totalSpans} SPANS`;
+    els.valDrift.classList.remove("readout-val--amber");
+  }
+
+  els.valPrio.textContent = `${info.totalIpc} IPC · ${info.totalPulses} PULSE`;
+  els.valPeak.textContent = info.verdict;
+  els.valPeak.classList.toggle("readout-val--amber", info.verdict !== "NOMINAL_LOCK");
+
+  els.cursorHint.textContent = isPinned
+    ? `SWIMLANE CURSOR · T+${info.tOffsetUs.toFixed(1)}µs / ${info.spanUs.toFixed(0)}µs (ESC CLEAR)`
+    : `MULTI-CORE SWIMLANE · ${info.totalSpans} SPANS · ${info.totalMarkers} MARKERS`;
+}
+
+const scope = new ScopeCanvas(els.scopeCanvas, updateScopeReadouts);
+const swimlane = new SwimlaneCanvas(els.swimlaneCanvas, updateSwimlaneReadouts);
+
+function setGraticuleView(mode) {
+  state.viewMode = mode === "swimlane" ? "swimlane" : "scope";
+  const isScope = state.viewMode === "scope";
+
+  els.btnViewScope.setAttribute("aria-pressed", String(isScope));
+  els.btnViewSwimlane.setAttribute("aria-pressed", String(!isScope));
+  els.scopeCanvas.hidden = !isScope;
+  els.swimlaneCanvas.hidden = isScope;
+  els.legendScope.hidden = !isScope;
+  els.legendSwimlane.hidden = isScope;
+  els.cellLinux.hidden = !isScope || !state.compareLinux;
+
+  if (isScope) {
+    els.keyCell1.textContent = "Vernier Δt";
+    els.keyCell2.textContent = "Course Drift";
+    els.keyCell3.textContent = "QNX Priority";
+    els.keyCell4.textContent = "Peak / SLA";
+    scope.resize();
+    if (state.history.length) {
+      updateScopeReadouts(state.history[state.history.length - 1], false);
+    }
+  } else {
+    els.keyCell1.textContent = "Trace Offset";
+    els.keyCell2.textContent = "Active Thread";
+    els.keyCell3.textContent = "IPC / Pulses";
+    els.keyCell4.textContent = "Audit Verdict";
+    swimlane.resize();
+    swimlane.setAudit(state.audit);
+    if (state.audit?.swimlane) {
+      markLabStepById("step-swimlane");
+    }
+  }
+}
 
 function renderIntegrity(frame) {
   if (!frame) return;
@@ -82,13 +185,19 @@ function renderIntegrity(frame) {
   const tripped = Boolean(frame.latched);
   els.annunciator.dataset.state = tripped ? "tripped" : "nominal";
   els.annunciatorText.textContent = tripped ? frame.latchReason || "FAILOVER LATCHED" : "NOMINAL LOCK";
-  els.catchBadge.textContent = tripped && frame.latchCatchUs !== null
-    ? `CAUGHT ${frame.latchCatchUs}µs`
-    : `SLA ${frame.slaLimitUs}µs`;
+  if (tripped && frame.latchCatchUs !== null) {
+    els.catchBadge.textContent = `CAUGHT ${frame.latchCatchUs}µs`;
+  } else if (frame.lastRecoveryUs != null) {
+    els.catchBadge.textContent = `PHOENIX ${Math.round(frame.lastRecoveryUs)}µs`;
+  } else {
+    els.catchBadge.textContent = `SLA ${frame.slaLimitUs}µs`;
+  }
 
-  const peak = state.history.reduce((m, f) => Math.max(m, f.backupRttUs), 0);
-  els.valPeak.textContent = `${peak.toFixed(1)} / ${frame.slaLimitUs} µs`;
-  els.valPeak.classList.toggle("readout-val--amber", peak > frame.slaLimitUs);
+  if (state.viewMode === "scope") {
+    const peak = state.history.reduce((m, f) => Math.max(m, f.backupRttUs), 0);
+    els.valPeak.textContent = `${peak.toFixed(1)} / ${frame.slaLimitUs} µs`;
+    els.valPeak.classList.toggle("readout-val--amber", peak > frame.slaLimitUs);
+  }
 }
 
 function renderFaultSwitches() {
@@ -107,6 +216,7 @@ function renderAudit(audit) {
   els.auditVerdict.textContent = audit.verdict;
   els.auditVerdict.dataset.warn = String(audit.verdict !== "NOMINAL_LOCK");
   els.auditMetrics.textContent = `p50: ${audit.p50Us}µs · p99: ${audit.p99Us}µs · Pulses: ${audit.failoverPulses}`;
+  swimlane.setAudit(audit);
 }
 
 function renderLedger(entries) {
@@ -151,6 +261,17 @@ function renderCodelab() {
   });
 }
 
+function markLabStepById(stepId) {
+  const matchIdx = CODELAB_STEPS.findIndex((s) => s.id === stepId);
+  if (matchIdx !== -1) {
+    state.completedSteps.add(stepId);
+    if (matchIdx >= state.activeLabStep) {
+      state.activeLabStep = Math.min(CODELAB_STEPS.length - 1, matchIdx + 1);
+    }
+    renderCodelab();
+  }
+}
+
 function markLabStepForFault(faultKey) {
   const matchIdx = CODELAB_STEPS.findIndex((s) => s.targetFault === faultKey);
   if (matchIdx !== -1) {
@@ -168,6 +289,98 @@ async function postJson(url, body) {
   });
   return res.json();
 }
+
+async function uploadTraceFile(file) {
+  if (!file) return;
+  const isKev = file.name.toLowerCase().endsWith(".kev");
+  els.traceDropwell.dataset.state = "uploading";
+  els.dropwellStatus.textContent = `UPLOADING ${file.name}...`;
+
+  try {
+    if (isKev) {
+      const buf = await file.arrayBuffer();
+      const res = await fetch("/api/trace/kev", {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: buf,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Upload failed");
+      if (data.audit) {
+        renderAudit(data.audit);
+        els.traceDropwell.dataset.state = "ready";
+        els.dropwellStatus.textContent = `DECODED ${file.name} · ${data.audit.eventCount} EV · ${data.audit.verdict}`;
+        markLabStepById("step-swimlane");
+      } else {
+        els.traceDropwell.dataset.state = "ready";
+        els.dropwellStatus.textContent = `SAVED ${file.name} (${data.bytes} B) · SDP DECODE UNAVAILABLE`;
+      }
+    } else {
+      const text = await file.text();
+      const res = await fetch("/api/trace/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: text,
+      });
+      const audit = await res.json();
+      if (!res.ok) throw new Error(audit.error || "Ingest failed");
+      renderAudit(audit);
+      els.traceDropwell.dataset.state = "ready";
+      els.dropwellStatus.textContent = `AUDITED ${file.name} · ${audit.eventCount} EV · ${audit.verdict}`;
+      markLabStepById("step-swimlane");
+    }
+  } catch (err) {
+    els.traceDropwell.dataset.state = "error";
+    els.dropwellStatus.textContent = `ERR: ${err.message}`;
+  }
+}
+
+// Wire Graticule Mode Bezel Toggle (SCOPE / SWIMLANE)
+els.btnViewScope.addEventListener("click", () => setGraticuleView("scope"));
+els.btnViewSwimlane.addEventListener("click", () => setGraticuleView("swimlane"));
+
+// Wire Compare Linux Bezel Toggle
+els.btnCompareLinux.addEventListener("click", () => {
+  state.compareLinux = !state.compareLinux;
+  els.btnCompareLinux.setAttribute("aria-pressed", String(state.compareLinux));
+  els.legendCh4.hidden = !state.compareLinux;
+  els.cellLinux.hidden = !state.compareLinux || state.viewMode !== "scope";
+  scope.setCompareLinux(state.compareLinux);
+  if (state.compareLinux && state.faults.cpu) {
+    markLabStepById("step-cpu-linux");
+  }
+});
+
+// Wire Drag-and-Drop Well & File Picker inside LOG Folio
+els.btnPickTrace.addEventListener("click", () => {
+  els.traceFileInput.click();
+});
+
+els.traceFileInput.addEventListener("change", () => {
+  const file = els.traceFileInput.files?.[0];
+  if (file) uploadTraceFile(file);
+  els.traceFileInput.value = "";
+});
+
+["dragenter", "dragover"].forEach((evName) => {
+  els.traceDropwell.addEventListener(evName, (e) => {
+    e.preventDefault();
+    els.traceDropwell.dataset.dragover = "true";
+  });
+});
+
+["dragleave", "dragend"].forEach((evName) => {
+  els.traceDropwell.addEventListener(evName, () => {
+    els.traceDropwell.dataset.dragover = "false";
+  });
+});
+
+els.traceDropwell.addEventListener("drop", (e) => {
+  e.preventDefault();
+  els.traceDropwell.dataset.dragover = "false";
+  const file = e.dataTransfer?.files?.[0];
+  if (file) uploadTraceFile(file);
+});
 
 // Wire Fault-Injection Switches
 for (const [key, input] of Object.entries(els.switches)) {
@@ -210,9 +423,7 @@ els.btnAuditSample.addEventListener("click", async () => {
   const audit = await res.json();
   renderAudit(audit);
   selectFolio("log");
-  state.completedSteps.add("step-baseline");
-  if (state.activeLabStep === 0) state.activeLabStep = 1;
-  renderCodelab();
+  markLabStepById("step-baseline");
 });
 
 // Notched Folio Tabs
@@ -270,6 +481,7 @@ function connectStream() {
         latched: snap.latched,
         latchReason: snap.latchReason,
         latchCatchUs: snap.latchCatchUs,
+        lastRecoveryUs: snap.lastRecoveryUs,
       });
     }
     renderLedger(snap.kernelLog);

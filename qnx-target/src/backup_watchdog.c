@@ -105,13 +105,16 @@ int main(int argc, char **argv) {
     uint32_t seen_reset_epoch = 0;
     int latched_failover = 0;
     int prev_fault_state = 0;
+    int primary_lost = (fd < 0);
+    uint64_t primary_lost_cycles = primary_lost ? now_cycles() : 0ULL;
+    double last_recovery_us = 0.0;
 
     printf("[VERNIER-BACKUP] Armed at SCHED_FIFO prio=40 (SLA=%.0fµs, cadence=%uµs)\n",
            sla_deadline_us, VERNIER_CYCLE_PERIOD_US);
 
     while (atomic_load(&g_running)) {
         seq++;
-        if (fd < 0 && (seq % 100 == 0)) {
+        if (fd < 0) {
             fd = open(VERNIER_DEVICE_PATH, O_RDWR);
         }
         double nominal_heading = sin((double)seq * 0.04) * 0.5;
@@ -147,16 +150,35 @@ int main(int argc, char **argv) {
             } else {
                 close(fd);
                 fd = -1;
+                if (!primary_lost) {
+                    primary_lost = 1;
+                    primary_lost_cycles = now_cycles();
+                }
             }
         }
 #endif
         uint64_t t1 = now_cycles();
         double rtt_us = cycles_to_us(t1 - t0);
 
+        if (ipc_ok && primary_lost) {
+            last_recovery_us = cycles_to_us(t1 - primary_lost_cycles);
+            primary_lost = 0;
+#ifdef __QNX__
+            char relock_ev[96];
+            snprintf(relock_ev, sizeof(relock_ev),
+                     "VERNIER:PHOENIX_RELOCK seq=%u recovery_us=%.2f",
+                     seq, last_recovery_us);
+            TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, 11, relock_ev);
+#endif
+            printf("[VERNIER-BACKUP] Phoenix relock on %s in %.2f us (seq=%u)\n",
+                   VERNIER_DEVICE_PATH, last_recovery_us, seq);
+        }
+
         if (ipc_ok && rep.reset_epoch != seen_reset_epoch) {
             seen_reset_epoch = rep.reset_epoch;
             latched_failover = 0;
             prev_fault_state = 0;
+            last_recovery_us = 0.0;
         }
 
         const char *verdict = "NOMINAL";
@@ -188,11 +210,11 @@ int main(int argc, char **argv) {
 #endif
         prev_fault_state = (pulse_code != 0);
 
-        char telemetry[384];
+        char telemetry[416];
         snprintf(telemetry, sizeof(telemetry),
                  "{\"layer\":\"backup\",\"seq\":%u,\"rtt_us\":%.2f,\"drift\":%.5f,"
-                 "\"priority\":40,\"latched\":%d,\"verdict\":\"%s\"}\n",
-                 seq, rtt_us, rep.measured_drift, latched_failover, verdict);
+                 "\"priority\":40,\"latched\":%d,\"recovery_us\":%.2f,\"verdict\":\"%s\"}\n",
+                 seq, rtt_us, rep.measured_drift, latched_failover, last_recovery_us, verdict);
         sendto(udp_sock, telemetry, strlen(telemetry), 0,
                (struct sockaddr *)&host_addr, sizeof(host_addr));
 

@@ -1,10 +1,10 @@
-# VERNIER Codelab: Microsecond Mutual-Watchdog Engineering on QNX 8.0
+# VERNIER Masterclass: 7-Step Microsecond Mutual-Watchdog Engineering on QNX 8.0
 
-**Time to complete:** ~25 minutes  
+**Time to complete:** ~35 minutes  
 **Target:** QNX Neutrino RTOS 8.0 (QNX Everywhere — QEMU `aarch64le` / `x86_64` or Raspberry Pi 4)  
 **Host:** macOS (Apple Silicon / Intel), Linux, or Windows
 
-In this codelab, you will build, run, stress-test, and forensically audit a **tri-layer mutual-watchdog system** on QNX 8.0 using native QNX Resource Managers, synchronous Message Passing (`MsgSend`/`MsgReply`), non-blocking Pulses (`MsgSendPulse`), `SCHED_FIFO` real-time priorities, and `tracelogger` kernel traces.
+In this 7-step QNX Everywhere Masterclass, you will build, run, stress-test, race against Linux CFS/EEVDF, self-heal, and forensically audit a **tri-layer mutual-watchdog system** on QNX 8.0 using native QNX Resource Managers (`io_read`, `io_write`, `procmgr_ability`), synchronous Message Passing (`MsgSend`/`MsgReply`), non-blocking Pulses (`MsgSendPulse`), `SCHED_FIFO` real-time priorities, a Phoenix process supervisor, and multi-core `tracelogger` `.kev` swimlane forensics.
 
 ---
 
@@ -23,7 +23,7 @@ In this codelab, you will build, run, stress-test, and forensically audit a **tr
    ```bash
    npm run qnx:build
    ```
-   This produces `sentinel_resmgr`, `backup_watchdog`, and `vernier-fault` in `qnx-target/build/aarch64le/`.
+   This produces `sentinel_resmgr`, `backup_watchdog`, `phoenix_supervisor`, and `vernier-fault` in `qnx-target/build/aarch64le/` (or `x86_64/`).
 
 ---
 
@@ -35,13 +35,13 @@ npm start
 ```
 Open `http://127.0.0.1:4800` (defaults to **Trace Replay** mode so you can inspect the instrument immediately, or switch to **QNX QEMU** once your target is booted).
 
-On your QNX 8.0 target, launch Layer 1:
+On your QNX 8.0 target, launch Layer 1 under the Phoenix supervisor:
 ```sh
-./sentinel_resmgr 10.0.2.2 &
+./phoenix_supervisor 10.0.2.2 &
 ./backup_watchdog 10.0.2.2 &
 ```
 **What is happening inside the QNX microkernel:**
-- `sentinel_resmgr` registers `/dev/sentinel` via `resmgr_attach()` at `SCHED_FIFO` priority **30**.
+- `sentinel_resmgr` registers `/dev/sentinel` via `resmgr_attach()` at `SCHED_FIFO` priority **30** and drops unnecessary privileges via `procmgr_ability()`.
 - `backup_watchdog` runs at `SCHED_FIFO` priority **40** and sends a `VERNIER_MSG_COURSE_CHECK` message every `500µs` via `MsgSendvs()`.
 - Both processes timestamp every exchange with `ClockCycles()` and stamp markers into QNX’s kernel trace buffer via `TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, ...)`.
 
@@ -49,19 +49,39 @@ On your QNX 8.0 target, launch Layer 1:
 
 ---
 
-## Step 2: Survive CPU Starvation (`SCHED_FIFO` Determinism)
+## Step 2: Inspect POSIX `/dev/sentinel` (`cat` / `echo`)
 
-Throw the **CPU STARVATION** switch on the Left Control Bay (or run `vernier-fault cpu on` on QNX).
+Because `/dev/sentinel` is a true QNX Resource Manager implementing `io_read` and `io_write`, any standard POSIX tool on the QNX shell can inspect telemetry or inject faults—no custom RPC client required:
 
-A medium-priority thread (`SCHED_FIFO` priority **22**) begins burning CPU cycles continuously. On a general-purpose OS, this introduces multi-millisecond scheduling jitter. On QNX 8.0, strict preemptive priority scheduling guarantees that `/dev/sentinel` (prio 30) and `backup_watchdog` (prio 40) preempt the burner instantaneously.
+```sh
+cat /dev/sentinel
+echo "drift on" > /dev/sentinel
+cat /dev/sentinel
+echo "reset" > /dev/sentinel
+```
 
-**Expected result:** Zero missed deadlines; the Annunciator stays **NOMINAL LOCK**.
+**What to observe:**
+- `cat /dev/sentinel` returns live telemetry (`seq`, `handler_us`, `drift`, `priority`, `fault_mask`, `reset_epoch`).
+- `echo "<fault> on|off" > /dev/sentinel` (`drift`, `cpu`, `prio`, `kill`, `reset`) toggles faults directly through the QNX pathname namespace.
+- After attaching `/dev/sentinel`, `sentinel_resmgr` calls `procmgr_ability()` to lock down its process capabilities while retaining only `PROCMGR_AID_PRIORITY` and `PROCMGR_AID_TRACE`.
 
 ---
 
-## Step 3: Catch Priority Inversion in Microseconds
+## Step 3: QNX vs. Linux CPU Starvation Showdown
 
-Throw the **PRIORITY INVERSION** switch (or run `vernier-fault prio on`).
+Click **Compare Linux** in the lower oscilloscope bezel to enable **CH4 · Linux CFS Baseline (µs)**, then throw the **CPU STARVATION** switch on the Left Control Bay (or run `vernier-fault cpu on` on QNX alongside `./qnx-target/scripts/run-linux-race.sh` on the host).
+
+A medium-priority burner saturates the CPU on both operating systems simultaneously:
+- **QNX 8.0 (`SCHED_FIFO`):** Strict preemptive priority scheduling guarantees that `/dev/sentinel` (prio 30) and `backup_watchdog` (prio 40) preempt the prio-22 burner instantaneously. CH1/CH2 remain locked well below `250µs`.
+- **Linux (`CFS/EEVDF`):** General-purpose fair scheduling introduces `800–4500µs` jitter spikes. Watch the dashed **CH4** trace smash straight through the `250µs` amber SLA hairline.
+
+**Expected result:** QNX maintains **NOMINAL LOCK** with zero missed deadlines while Linux breaches the SLA ceiling by an order of magnitude.
+
+---
+
+## Step 4: Catch Priority Inversion in Microseconds
+
+Throw the **PRIORITY INVERSION** switch (or run `echo "prio on" > /dev/sentinel`).
 
 A low-priority thread (prio **10**) acquires `g_shared_bus_lock` while `/dev/sentinel` (prio **30**) waits on it. Because the mutex is initialized with `PTHREAD_PRIO_INHERIT`, the QNX microkernel temporarily boosts the holder to priority 30 (`THREAD:THPRIORITY` in `tracelogger`). When worst-case lock hold time pushes RTT past `250µs`, `backup_watchdog` (prio **40**) immediately fires a non-blocking `MsgSendPulse(VERNIER_PULSE_DEADLINE)` and latches **FAILOVER_DEADLINE_MISS**.
 
@@ -69,26 +89,34 @@ A low-priority thread (prio **10**) acquires `g_shared_bus_lock` while `/dev/sen
 
 ---
 
-## Step 4: Trap Silent Course Drift
+## Step 5: Trap Silent Course Drift
 
-Click **Reset Watchdog Latch**, then throw **COURSE DRIFT** (or run `vernier-fault drift on`).
+Click **Reset Watchdog Latch**, then throw **COURSE DRIFT** (or run `echo "drift on" > /dev/sentinel`).
 
 Primary continues replying fast (`<30µs`), but its trajectory slips `+0.085 rad` past the `0.015 rad` ceiling. Because the mutual-watchdog verifies both **timing** and **course state**, `backup_watchdog` catches the slip on the very next cycle (~27–40µs) and latches **FAILOVER_COURSE_DRIFT**.
 
 ---
 
-## Step 5: Instant Failover on Primary Death
+## Step 6: Phoenix Self-Healing on `KILL PRIMARY`
 
-Click **Reset Watchdog Latch**, then throw **KILL PRIMARY** (or run `vernier-fault kill on`).
+Click **Reset Watchdog Latch**, then throw **KILL PRIMARY** (or run `echo "kill on" > /dev/sentinel`).
 
-`sentinel_resmgr` executes `_exit(99)` without cleanup. Instead of waiting for a multi-second TCP or software heartbeat timeout, QNX’s synchronous IPC immediately unblocks `backup_watchdog`’s `MsgSendvs()` with an error status in ~20µs. `backup_watchdog` fires `VERNIER_PULSE_FAILOVER` and assumes **AUTHORITY** before a single control frame is lost.
+`sentinel_resmgr` executes `_exit(99)` without cleanup:
+1. **Instant Failover (~20µs):** QNX’s synchronous IPC immediately unblocks `backup_watchdog`’s `MsgSendvs()` with an error status. `backup_watchdog` fires `VERNIER_PULSE_FAILOVER` and assumes **AUTHORITY** before a single control frame is lost.
+2. **Phoenix Self-Healing:** `phoenix_supervisor` (`SCHED_FIFO` prio **45**) detects the abnormal exit via `waitpid()`, stamps `VERNIER:PHOENIX_RESPAWN` into the kernel trace, and respawns `sentinel_resmgr` via `posix_spawn()`.
+3. **Automatic Re-Lock:** `backup_watchdog` reconnects to `/dev/sentinel`, measures `recovery_us`, stamps `VERNIER:PHOENIX_RELOCK`, and reports the recovery time into the Microkernel Event Ledger.
 
 ---
 
-## Step 6: Capture & Audit a Real QNX 8.0 `.kev` Kernel Trace
+## Step 7: Multi-Core `.kev` Swimlane Forensics
 
-Run the automated capture script from your Mac host:
+Capture a real QNX 8.0 kernel trace from your Mac host:
 ```bash
 npm run qnx:trace
 ```
-This runs `tracelogger -w -s 2` on the QNX 8.0 target, decodes the `.kev` file with `traceprinter`, and POSTs it to `/api/trace/ingest` so Layer 2 independently verifies every microsecond claim made by Layer 1.
+Or open the **LOG** folio on the right margin and **drag-and-drop** any `.kev` or `traceprinter` `.trace.txt` file directly into the recessed **DROP .KEV OR .TRACE.TXT CAPTURE** well (uploads `.kev` to `POST /api/trace/kev` for automatic Docker `traceprinter` decoding, and `.txt` to `POST /api/trace/ingest`).
+
+Switch the top Center Graticule bezel toggle from **SCOPE** to **SWIMLANE**:
+- Inspect **CPU 0 / CPU 1** kernel thread execution spans color-coded by QNX priority and state.
+- Scrub the hairline cursor across VERNIER user-event markers (`COURSE_OK`, `SND_PULSE`, `THPRIORITY`, `FAILOVER_*`, `PHOENIX_RESPAWN`).
+- Verify the **IPC Message-Passing & Pulse Graph** along the lower strip showing exact IPC counts, `p50` latencies, and failover pulses between Primary, Backup, and Supervisor PIDs.
