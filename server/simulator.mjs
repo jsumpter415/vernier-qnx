@@ -78,6 +78,7 @@ export class VernierEngine {
     this.latched = false;
     this.latchReason = null;
     this.latchCatchUs = null;
+    this.lastRecoveryUs = null;
     this._pushLog("RESET", "Watchdog latch cleared; /dev/sentinel restored to nominal lock", 0, 40, "NOMINAL");
   }
 
@@ -143,14 +144,17 @@ export class VernierEngine {
     const verdict = packet.verdict || "NOMINAL";
 
     if (typeof packet.recovery_us === "number" && packet.recovery_us > 0) {
-      this.lastRecoveryUs = Number(packet.recovery_us.toFixed(2));
-      this._pushLog(
-        "PHOENIX",
-        `Backup peer relocked /dev/sentinel in ${this.lastRecoveryUs}µs`,
-        this.lastRecoveryUs,
-        40,
-        "NOMINAL"
-      );
+      const recUs = Number(packet.recovery_us.toFixed(2));
+      if (recUs !== this.lastRecoveryUs) {
+        this.lastRecoveryUs = recUs;
+        this._pushLog(
+          "PHOENIX",
+          `Backup peer relocked /dev/sentinel in ${this.lastRecoveryUs}µs`,
+          this.lastRecoveryUs,
+          40,
+          "NOMINAL"
+        );
+      }
     }
 
     if (verdict !== "NOMINAL") {
@@ -194,7 +198,8 @@ export class VernierEngine {
 
     let primaryUs = 16.5 + jitter;
     let backupRttUs = 24.0 + jitter * 1.3;
-    let linuxRttUs = 32.0 + jitter * 1.4; // ~35µs nominal Linux CFS baseline
+    const liveLinux = Date.now() - this.lastLinuxPacketAt < 2000;
+    let linuxRttUs = liveLinux ? this.lastLinuxRttUs : 32.0 + jitter * 1.4; // live UDP :48003 or ~35µs nominal
     let drift = Math.abs(Math.sin(this.seq * 0.19)) * 0.004;
     let activePriority = 30;
     let cpuLoadPct = 11 + Math.round(jitter * 1.4);
@@ -206,10 +211,12 @@ export class VernierEngine {
       cpuLoadPct = 96;
       primaryUs += 14.2 + jitter * 0.8;
       backupRttUs += 19.5 + jitter;
-      // Linux CFS/EEVDF experiences 800-4500µs scheduling jitter spikes under CPU starvation
-      const cfsWave = Math.abs(Math.sin(this.seq * 0.93) * Math.cos(this.seq * 0.37));
-      const cfsBurst = this.seq % 3 === 0 ? 1850 + cfsWave * 2450 : 840 + cfsWave * 1620;
-      linuxRttUs = Math.min(4500, Math.max(800, cfsBurst + jitter * 35));
+      if (!liveLinux) {
+        // Linux CFS/EEVDF experiences 800-4500µs scheduling jitter spikes under CPU starvation
+        const cfsWave = Math.abs(Math.sin(this.seq * 0.93) * Math.cos(this.seq * 0.37));
+        const cfsBurst = this.seq % 3 === 0 ? 1850 + cfsWave * 2450 : 840 + cfsWave * 1620;
+        linuxRttUs = Math.min(4500, Math.max(800, cfsBurst + jitter * 35));
+      }
     }
 
     if (this.faults.prio) {

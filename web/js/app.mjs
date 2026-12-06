@@ -221,19 +221,29 @@ function renderAudit(audit) {
 
 function renderLedger(entries) {
   if (!entries) return;
-  els.ledgerList.innerHTML = entries
-    .slice(0, 28)
-    .map(
-      (e) => `
-      <li class="ledger-entry" data-severity="${e.severity}">
-        <div class="ledger-head">
-          <span>${e.kind} · PRIO ${e.priority}</span>
-          <span>T+${e.tUs}µs</span>
-        </div>
-        <div class="ledger-msg">${e.message}</div>
-      </li>`
-    )
-    .join("");
+  const frag = document.createDocumentFragment();
+  for (const e of entries.slice(0, 28)) {
+    const li = document.createElement("li");
+    li.className = "ledger-entry";
+    li.dataset.severity = String(e.severity ?? "NOMINAL");
+
+    const head = document.createElement("div");
+    head.className = "ledger-head";
+
+    const left = document.createElement("span");
+    left.textContent = `${e.kind ?? "LOG"} · PRIO ${e.priority ?? 0}`;
+    const right = document.createElement("span");
+    right.textContent = `T+${e.tUs ?? 0}µs`;
+    head.append(left, right);
+
+    const msg = document.createElement("div");
+    msg.className = "ledger-msg";
+    msg.textContent = String(e.message ?? "");
+
+    li.append(head, msg);
+    frag.append(li);
+  }
+  els.ledgerList.replaceChildren(frag);
 }
 
 function renderCodelab() {
@@ -311,6 +321,9 @@ async function uploadTraceFile(file) {
         els.traceDropwell.dataset.state = "ready";
         els.dropwellStatus.textContent = `DECODED ${file.name} · ${data.audit.eventCount} EV · ${data.audit.verdict}`;
         markLabStepById("step-swimlane");
+      } else if (data.error) {
+        els.traceDropwell.dataset.state = "error";
+        els.dropwellStatus.textContent = `DECODE ERROR: ${data.error}`;
       } else {
         els.traceDropwell.dataset.state = "ready";
         els.dropwellStatus.textContent = `SAVED ${file.name} (${data.bytes} B) · SDP DECODE UNAVAILABLE`;

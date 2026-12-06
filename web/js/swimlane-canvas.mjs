@@ -450,20 +450,30 @@ export class SwimlaneCanvas {
       return;
     }
 
-    // Build node list (derive from edges if nodes array is empty)
-    const displayNodes = nodes.length
-      ? nodes.slice(0, 6)
-      : Array.from(new Set(edges.flatMap((e) => [String(e.from), String(e.to)]))).slice(0, 6);
+    // Responsive node cap so plates never overlap on 375px mobile viewports
+    const maxNodes = Math.max(2, Math.min(6, Math.floor((w - 24) / 88)));
+    const edgeScore = new Map();
+    for (const e of edges) {
+      const f = String(e.from);
+      const t = String(e.to);
+      edgeScore.set(f, (edgeScore.get(f) || 0) + (e.count || 1) + (e.pulses || 0) * 5);
+      edgeScore.set(t, (edgeScore.get(t) || 0) + (e.count || 1) + (e.pulses || 0) * 5);
+    }
+
+    const baseNodes = nodes.length
+      ? [...nodes].sort((a, b) => (edgeScore.get(nodeId(b)) || 0) - (edgeScore.get(nodeId(a)) || 0))
+      : Array.from(new Set(edges.flatMap((e) => [String(e.from), String(e.to)])));
+    const displayNodes = baseNodes.slice(0, maxNodes);
 
     const innerTop = y + 24;
     const innerH = Math.max(28, h - 30);
-    const nodeW = Math.min(132, Math.max(76, Math.floor((w - 28) / Math.max(displayNodes.length, 2)) - 24));
+    const nodeW = Math.min(132, Math.max(68, Math.floor((w - 24 - Math.max(0, displayNodes.length - 1) * 12) / Math.max(displayNodes.length, 1))));
     const nodeH = Math.min(30, Math.max(22, innerH - 12));
     const nodeY = innerTop + Math.floor((innerH - nodeH) / 2);
 
     const positions = new Map();
     const count = displayNodes.length;
-    const gap = count > 1 ? (w - 24 - nodeW * count) / (count - 1) : 0;
+    const gap = count > 1 ? Math.max(8, (w - 24 - nodeW * count) / (count - 1)) : 0;
 
     displayNodes.forEach((n, idx) => {
       const nx = count === 1 ? x + Math.floor((w - nodeW) / 2) : x + 12 + idx * (nodeW + gap);

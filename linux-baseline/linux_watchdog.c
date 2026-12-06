@@ -64,8 +64,8 @@ static inline uint64_t now_ns(void) {
 }
 
 static inline uint32_t compute_checksum(uint32_t seq, double heading, double velocity) {
-    uint32_t h = (uint32_t)(heading * 100000.0);
-    uint32_t v = (uint32_t)(velocity * 1000.0);
+    uint32_t h = (uint32_t)(int32_t)(heading * 100000.0);
+    uint32_t v = (uint32_t)(int32_t)(velocity * 1000.0);
     return (seq * 2654435761u) ^ (h * 40503u) ^ (v * 12289u);
 }
 

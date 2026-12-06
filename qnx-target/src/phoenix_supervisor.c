@@ -33,9 +33,9 @@
 
 extern char **environ;
 
-static atomic_int g_running   = 1;
-static pid_t      g_child_pid = -1;
-static uint64_t   g_cycles_per_sec = 1000000000ULL;
+static atomic_int             g_running   = 1;
+static volatile sig_atomic_t  g_child_pid = -1;
+static uint64_t               g_cycles_per_sec = 1000000000ULL;
 
 static inline uint64_t now_cycles(void) {
 #ifdef __QNX__
@@ -106,19 +106,22 @@ int main(int argc, char **argv) {
 
     uint32_t respawn_count = 0;
 
-    int rc = spawn_sentinel(sentinel_path, host_ip, &g_child_pid);
+    pid_t initial_pid = -1;
+    int rc = spawn_sentinel(sentinel_path, host_ip, &initial_pid);
     if (rc != 0) {
         fprintf(stderr, "[VERNIER-PHOENIX] Initial posix_spawn(%s) failed: %s\n",
                 sentinel_path, strerror(rc));
         if (udp_sock >= 0) close(udp_sock);
         return EXIT_FAILURE;
     }
+    g_child_pid = (sig_atomic_t)initial_pid;
 
     printf("[VERNIER-PHOENIX] Launched sentinel_resmgr (pid=%d)\n", (int)g_child_pid);
 
     while (atomic_load(&g_running)) {
         int status = 0;
-        pid_t ended = waitpid(g_child_pid, &status, 0);
+        pid_t current = (pid_t)g_child_pid;
+        pid_t ended = waitpid(current, &status, 0);
         if (ended < 0) {
             if (errno == EINTR) continue;
             perror("[VERNIER-PHOENIX] waitpid");
@@ -142,14 +145,15 @@ int main(int argc, char **argv) {
         respawn_count++;
 
         pid_t new_pid = -1;
-        rc = spawn_sentinel(sentinel_path, host_ip, &new_pid);
-        if (rc != 0) {
-            fprintf(stderr, "[VERNIER-PHOENIX] Respawn posix_spawn(%s) failed: %s\n",
+        while (atomic_load(&g_running)) {
+            rc = spawn_sentinel(sentinel_path, host_ip, &new_pid);
+            if (rc == 0) break;
+            fprintf(stderr, "[VERNIER-PHOENIX] Respawn posix_spawn(%s) failed: %s (retrying)\n",
                     sentinel_path, strerror(rc));
             usleep(10000);
-            continue;
         }
-        g_child_pid = new_pid;
+        if (!atomic_load(&g_running) || new_pid <= 0) break;
+        g_child_pid = (sig_atomic_t)new_pid;
 
 #ifdef __QNX__
         /* Wait briefly until /dev/sentinel is re-attached so respawn_ms reflects

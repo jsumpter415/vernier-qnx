@@ -34,10 +34,23 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+const MAX_UPLOAD_BYTES = 32 * 1024 * 1024; // 32 MB safety cap
+
 function readRawBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on("data", (c) => chunks.push(c));
+    let total = 0;
+    req.on("data", (c) => {
+      total += c.length;
+      if (total > MAX_UPLOAD_BYTES) {
+        const err = new Error("Payload exceeds 32 MB limit");
+        err.statusCode = 413;
+        req.destroy(err);
+        reject(err);
+        return;
+      }
+      chunks.push(c);
+    });
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
@@ -240,64 +253,77 @@ export function createVernierServer({
     }
 
     if (req.method === "POST" && url.pathname === "/api/trace/kev") {
-      const raw = await readRawBody(req);
-      if (!raw.length) {
-        return sendJson(res, 400, { error: "Empty .kev payload" });
-      }
-      const capDir = path.resolve(__dirname, "../captures");
-      fs.mkdirSync(capDir, { recursive: true });
-      const outPath = path.join(capDir, "vernier_live.kev");
-      fs.writeFileSync(outPath, raw);
-
-      const qnxSdpDir = findQnxSdpDir();
-      if (qnxSdpDir) {
-        try {
-          const traceText = await decodeKevWithDocker(capDir, qnxSdpDir);
-          lastAudit = auditQnxTrace(traceText);
-          broadcast("audit", lastAudit);
-          return sendJson(res, 200, {
-            saved: outPath,
-            bytes: raw.length,
-            decoded: true,
-            ...lastAudit,
-            audit: lastAudit,
-          });
-        } catch (err) {
-          return sendJson(res, 200, {
-            saved: outPath,
-            bytes: raw.length,
-            decoded: false,
-            error: err?.message || "Docker traceprinter decode failed",
-          });
+      try {
+        const raw = await readRawBody(req);
+        if (!raw.length) {
+          return sendJson(res, 400, { error: "Empty .kev payload" });
         }
-      }
+        const capDir = path.resolve(__dirname, "../captures");
+        fs.mkdirSync(capDir, { recursive: true });
+        const outPath = path.join(capDir, "vernier_live.kev");
+        fs.writeFileSync(outPath, raw);
 
-      return sendJson(res, 200, { saved: outPath, bytes: raw.length, decoded: false });
+        const qnxSdpDir = findQnxSdpDir();
+        if (qnxSdpDir) {
+          try {
+            const traceText = await decodeKevWithDocker(capDir, qnxSdpDir);
+            lastAudit = auditQnxTrace(traceText);
+            broadcast("audit", lastAudit);
+            return sendJson(res, 200, {
+              saved: outPath,
+              bytes: raw.length,
+              decoded: true,
+              ...lastAudit,
+              audit: lastAudit,
+            });
+          } catch (err) {
+            return sendJson(res, 200, {
+              saved: outPath,
+              bytes: raw.length,
+              decoded: false,
+              error: err?.message || "Docker traceprinter decode failed",
+            });
+          }
+        }
+
+        return sendJson(res, 200, { saved: outPath, bytes: raw.length, decoded: false });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 500, { error: err?.message || "Upload failed" });
+      }
     }
 
     if (req.method === "POST" && url.pathname === "/api/trace/ingest") {
-      const traceText = await readBody(req);
-      if (!traceText.trim()) {
-        return sendJson(res, 400, { error: "Empty trace payload" });
+      try {
+        const traceText = await readBody(req);
+        if (!traceText.trim()) {
+          return sendJson(res, 400, { error: "Empty trace payload" });
+        }
+        lastAudit = auditQnxTrace(traceText);
+        broadcast("audit", lastAudit);
+        return sendJson(res, 200, lastAudit);
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 500, { error: err?.message || "Ingest failed" });
       }
-      lastAudit = auditQnxTrace(traceText);
-      broadcast("audit", lastAudit);
-      return sendJson(res, 200, lastAudit);
     }
 
     if (req.method === "GET" && url.pathname === "/api/trace/sample") {
-      const text = fs.readFileSync(DEFAULT_TRACE_PATH, "utf8");
-      lastAudit = auditQnxTrace(text);
-      broadcast("audit", lastAudit);
-      return sendJson(res, 200, lastAudit);
+      try {
+        const text = fs.readFileSync(DEFAULT_TRACE_PATH, "utf8");
+        lastAudit = auditQnxTrace(text);
+        broadcast("audit", lastAudit);
+        return sendJson(res, 200, lastAudit);
+      } catch (err) {
+        return sendJson(res, 500, { error: err?.message || "Sample trace unavailable" });
+      }
     }
 
     // Static web instrument assets
     const reqPath = url.pathname === "/" ? "/index.html" : url.pathname;
     const safePath = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, "");
-    const filePath = path.join(WEB_DIR, safePath);
+    const filePath = path.resolve(WEB_DIR, `.${path.sep}${safePath}`);
+    const rel = path.relative(WEB_DIR, filePath);
 
-    if (!filePath.startsWith(WEB_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    if (rel.startsWith("..") || path.isAbsolute(rel) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");
       return;

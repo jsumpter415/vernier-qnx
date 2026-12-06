@@ -239,3 +239,28 @@ test("Server ingests live Linux baseline UDP packets and exposes linuxRttUs on f
     await srv.close();
   }
 });
+
+test("VernierEngine deduplicates Phoenix relock logs and clears lastRecoveryUs on resetLatch", () => {
+  const engine = new VernierEngine();
+  engine.setMode("live_qemu");
+
+  engine.ingestLiveUdpPacket({ layer: "backup", seq: 10, rtt_us: 45, drift: 0, recovery_us: 1240.5, verdict: "NOMINAL" });
+  engine.ingestLiveUdpPacket({ layer: "backup", seq: 11, rtt_us: 44, drift: 0, recovery_us: 1240.5, verdict: "NOMINAL" });
+  engine.ingestLiveUdpPacket({ layer: "backup", seq: 12, rtt_us: 46, drift: 0, recovery_us: 1240.5, verdict: "NOMINAL" });
+
+  const phoenixLogs = engine.kernelLog.filter((e) => e.kind === "PHOENIX");
+  assert.equal(phoenixLogs.length, 1);
+  assert.equal(engine.lastRecoveryUs, 1240.5);
+
+  engine.resetLatch();
+  assert.equal(engine.lastRecoveryUs, null);
+});
+
+test("VernierEngine uses live Linux CFS UDP telemetry even in replay mode when connected", () => {
+  const engine = new VernierEngine();
+  engine.setFault("cpu", true);
+  engine.ingestLinuxUdpPacket({ layer: "linux_baseline", seq: 42, rtt_us: 3912.75, cpu_starve: 1 });
+
+  const frame = engine.step();
+  assert.equal(frame.linuxRttUs, 3912.75);
+});

@@ -229,16 +229,22 @@ export function buildSwimlane(events) {
   }
 
   spans.sort((a, b) => a.startUs - b.startUs);
-  for (const sp of spans) {
-    if (sp.endUs > tMaxUs) tMaxUs = sp.endUs;
+  const slicedSpans = spans.slice(0, 400);
+  const slicedMarkers = markers.slice(0, 250);
+  let effectiveMaxUs = tMinUs;
+  for (const sp of slicedSpans) {
+    if (sp.endUs > effectiveMaxUs) effectiveMaxUs = sp.endUs;
+  }
+  for (const mk of slicedMarkers) {
+    if (mk.timeUs > effectiveMaxUs) effectiveMaxUs = mk.timeUs;
   }
 
   return {
     cpus,
     tMinUs,
-    tMaxUs: Number(tMaxUs.toFixed(2)),
-    spans: spans.slice(0, 400),
-    markers: markers.slice(0, 250),
+    tMaxUs: Number(effectiveMaxUs.toFixed(2)),
+    spans: slicedSpans,
+    markers: slicedMarkers,
   };
 }
 
@@ -402,6 +408,7 @@ export function auditQnxTrace(traceText, options = {}) {
     const ev = parseTraceLine(lines[i], i + 1, cyclesPerSec);
     if (ev) events.push(ev);
   }
+  events.sort((a, b) => a.timeUs - b.timeUs);
 
   // Identify VERNIER PIDs from USREVENT markers so unrelated OS IPC/pulses aren't miscounted
   const vernierPids = new Set();

@@ -4,17 +4,19 @@
 
 ## Tri-Layer Architecture
 
-1. **Layer 1 — QNX 8.0 Mutual-Watchdog Core (`qnx-target/`)**
-   - `sentinel_resmgr.c`: Native QNX Resource Manager mounted at `/dev/sentinel` (`resmgr_attach`, `dispatch_create`, `dispatch_handler`), running at `SCHED_FIFO` priority 30 with `ClockCycles()` / `SYSPAGE_ENTRY(qtime)->cycles_per_sec` sub-microsecond timing and `PTHREAD_PRIO_INHERIT` mutexes.
-   - `backup_watchdog.c`: Paired redundant peer running at `SCHED_FIFO` priority 40 that cross-checks `/dev/sentinel` every `500µs` via synchronous `MsgSendvs` / `MsgReply`. On deadline miss (`>250µs`), course drift (`>0.015 rad`), or abrupt primary death, it fires a non-blocking `MsgSendPulse` failover and stamps `TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, ...)` directly into QNX’s `tracelogger` buffer.
+1. **Layer 1 — QNX 8.0 Mutual-Watchdog & Phoenix Self-Healing Core (`qnx-target/`)**
+   - `sentinel_resmgr.c`: Native QNX Resource Manager mounted at `/dev/sentinel` (`resmgr_attach`, `dispatch_create`, `io_read`, `io_write`, `io_msg`), running at `SCHED_FIFO` priority 30 with `ClockCycles()`, `PTHREAD_PRIO_INHERIT` mutexes, and `procmgr_ability()` least-privilege sandboxing. Supports native POSIX shell inspection (`cat /dev/sentinel`) and fault control (`echo "drift on" > /dev/sentinel`).
+   - `backup_watchdog.c`: Paired redundant peer running at `SCHED_FIFO` priority 40 that cross-checks `/dev/sentinel` every `500µs` via `MsgSendvs` / `MsgReply`. On deadline miss (`>250µs`), course drift (`>0.015 rad`), or abrupt primary death, it fires a rising-edge `MsgSendPulse` failover (drained by a prio-40 `MsgReceivePulse` thread), measures `recovery_us` on Phoenix relock, and stamps `TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, ...)` directly into `tracelogger`.
+   - `phoenix_supervisor.c`: `SCHED_FIFO` priority 45 supervisor using `posix_spawn` + `waitpid` that detects abrupt primary exit (`_exit(99)`), stamps `VERNIER:PHOENIX_RESPAWN`, respawns `/dev/sentinel` immediately, and streams recovery telemetry over UDP `:48001`.
    - `fault_injector.c`: QNX CLI (`vernier-fault <cpu|prio|drift|kill|reset>`) sending live fault-injection IPC messages to `/dev/sentinel`.
+   - **Linux CFS Baseline (`linux-baseline/`):** Portable POSIX C peer (`linux_watchdog.c` + `qnx-target/scripts/run-linux-race.sh`) streaming Ubuntu Linux CFS/EEVDF jitter over UDP `:48003` (controlled via `:48004`) for a live side-by-side QNX 8.0 vs. Linux CPU Starvation showdown.
 
-2. **Layer 2 — Independent Kernel Flight Recorder & Auditor (`server/`)**
-   - `trace-parser.mjs`: Parses real QNX 8.0 `traceprinter` output (produced from `tracelogger -w`) and independently audits `MsgSend` -> `MsgReply` latency, SLA ceiling breaches, `THPRIORITY` boosts, and `SND_PULSE` failovers.
-   - `server.mjs`: Zero-dependency Node.js server streaming live telemetry via Server-Sent Events (`:4800`), listening for real QNX 8.0 UDP telemetry (`:48001`), and exposing `/api/trace/ingest` for live `.kev` audits.
+2. **Layer 2 — Independent Kernel Flight Recorder, `.kev` Auto-Decoder & Swimlane Engine (`server/`)**
+   - `trace-parser.mjs`: Parses real QNX 8.0 `traceprinter` output (`TRACE_CYCLES_PER_SEC`, `COMM`, `THREAD`, `USREVENT`), audits `p50`/`p99` IPC latency and SLA breaches, and generates `buildSwimlane()` (multi-core CPU0/CPU1 thread bands) + `buildIpcGraph()`.
+   - `server.mjs`: Zero-dependency Node.js server streaming live telemetry via SSE (`:4800`), listening for live QNX 8.0 (`:48001`) and Linux CFS (`:48003`) UDP telemetry, forwarding fault toggles (`:48002`/`:48004`), and auto-decoding uploaded `.kev` files via Docker `traceprinter` (`POST /api/trace/kev`).
 
-3. **Layer 3 — Phosphor Oscilloscope Workbench & Codelab (`web/` + `CODELAB.md`)**
-   - An avionics flight-test rack & phosphor oscilloscope interface with guarded fault-injection switches, a 3-channel 10×8 graticule with draggable Vernier `Δt` cursor, a live microkernel event ledger, and an embedded 5-step **QNX Everywhere Codelab**.
+3. **Layer 3 — Phosphor Oscilloscope, Multi-Core Swimlane & 7-Step Masterclass (`web/` + `CODELAB.md`)**
+   - An avionics flight-test rack interface with guarded fault-injection switches, a 4-channel oscilloscope (`CH1 Primary`, `CH2 Backup RTT`, `CH3 QNX Priority`, `CH4 Compare Linux CFS`), a `SCOPE` / `SWIMLANE` multi-core kernel analyzer with IPC graph, a `.kev / .trace.txt` drag-and-drop well, and a **7-step QNX Everywhere Masterclass Codelab**.
 
 ## Evidence of QNX 8.0 Use
 

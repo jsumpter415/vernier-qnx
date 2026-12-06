@@ -163,6 +163,9 @@ int main(int argc, char **argv) {
         if (ipc_ok && primary_lost) {
             last_recovery_us = cycles_to_us(t1 - primary_lost_cycles);
             primary_lost = 0;
+            /* Sync seen_reset_epoch to newly respawned primary so epoch=0 doesn't
+             * falsely trigger a latch reset and wipe last_recovery_us before sendto. */
+            seen_reset_epoch = rep.reset_epoch;
 #ifdef __QNX__
             char relock_ev[96];
             snprintf(relock_ev, sizeof(relock_ev),
@@ -174,7 +177,7 @@ int main(int argc, char **argv) {
                    VERNIER_DEVICE_PATH, last_recovery_us, seq);
         }
 
-        if (ipc_ok && rep.reset_epoch != seen_reset_epoch) {
+        if (ipc_ok && rep.reset_epoch > seen_reset_epoch) {
             seen_reset_epoch = rep.reset_epoch;
             latched_failover = 0;
             prev_fault_state = 0;

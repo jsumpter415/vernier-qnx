@@ -85,8 +85,8 @@ typedef struct {
 } vernier_fault_msg_t;
 
 static inline uint32_t vernier_compute_checksum(uint32_t seq, double heading, double velocity) {
-    uint64_t h = (uint64_t)(heading * 100000.0);
-    uint64_t v = (uint64_t)(velocity * 100000.0);
+    uint64_t h = (uint64_t)(int64_t)(heading * 100000.0);
+    uint64_t v = (uint64_t)(int64_t)(velocity * 100000.0);
     return (uint32_t)((seq * 2654435761u) ^ (h * 0x9e3779b9u) ^ (v * 0x85ebca6bu));
 }
 
