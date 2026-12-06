@@ -122,6 +122,11 @@ body {
   color: var(--ink-primary);
 }
 
+.bezel-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .bezel-btn:focus-visible {
   outline: 3px solid var(--amber);
   outline-offset: 2px;

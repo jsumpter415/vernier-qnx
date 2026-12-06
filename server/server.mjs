@@ -130,6 +130,7 @@ export function createVernierServer({
 
   let lastAudit = auditQnxTrace(fs.readFileSync(DEFAULT_TRACE_PATH, "utf8"));
   let pendingLiveFrame = null;
+  let captureInFlight = false;
 
   const broadcast = (eventName, payload) => {
     const msg = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -254,21 +255,32 @@ export function createVernierServer({
     }
 
     if (req.method === "POST" && url.pathname === "/api/trace/capture") {
+      if (captureInFlight) {
+        return sendJson(res, 409, { error: "A live QNX .kev capture is already in progress" });
+      }
+      const sshHost = (process.env.QNX_HOST_SSH || "root@127.0.0.1").trim();
+      const sshPort = String(process.env.QNX_PORT_SSH || "2222").trim();
+      const validHost = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._:-]+$|^[a-zA-Z0-9._:-]+$/.test(sshHost) && !sshHost.startsWith("-");
+      const portNum = Number(sshPort);
+      if (!validHost || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return sendJson(res, 400, { error: "Invalid QNX_HOST_SSH or QNX_PORT_SSH configuration" });
+      }
+
+      captureInFlight = true;
       try {
         const capDir = path.resolve(__dirname, "../captures");
         fs.mkdirSync(capDir, { recursive: true });
         const kevPath = path.join(capDir, "vernier_live.kev");
-        const sshHost = process.env.QNX_HOST_SSH || "root@127.0.0.1";
-        const sshPort = process.env.QNX_PORT_SSH || "2222";
 
         await new Promise((resolve, reject) => {
           execFile(
             "ssh",
             [
-              "-p", sshPort,
+              "-p", String(portNum),
               "-o", "StrictHostKeyChecking=no",
               "-o", "ConnectTimeout=3",
               "-o", "BatchMode=yes",
+              "--",
               sshHost,
               "tracelogger -w -s 1 -f /tmp/vernier_live.kev",
             ],
@@ -280,7 +292,7 @@ export function createVernierServer({
         await new Promise((resolve, reject) => {
           execFile(
             "scp",
-            ["-P", sshPort, "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes", `${sshHost}:/tmp/vernier_live.kev`, kevPath],
+            ["-P", String(portNum), "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes", "--", `${sshHost}:/tmp/vernier_live.kev`, kevPath],
             { timeout: 15000 },
             (err) => (err ? reject(new Error("Failed to copy /tmp/vernier_live.kev from QNX target")) : resolve())
           );
@@ -296,6 +308,8 @@ export function createVernierServer({
         return sendJson(res, 200, { saved: kevPath, decoded: true, audit: lastAudit });
       } catch (err) {
         return sendJson(res, 502, { error: err?.message || "Live QNX .kev capture failed" });
+      } finally {
+        captureInFlight = false;
       }
     }
 

@@ -393,3 +393,41 @@ test("parseTraceLine extracts recovery_us and ms on Phoenix markers", () => {
   assert.equal(relock.vernierTag, "PHOENIX_RELOCK");
   assert.equal(relock.measuredUs, 24311);
 });
+
+test("vernier-audit CLI rejects NaN --sla and empty trace files with exit code 1", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const cli = path.resolve(__dirname, "../bin/vernier-audit.mjs");
+  const sample = path.resolve(__dirname, "../server/fixtures/sample_qnx8_trace.txt");
+
+  const badSla = spawnSync(process.execPath, [cli, sample, "--sla", "abc"], { encoding: "utf8" });
+  assert.equal(badSla.status, 1);
+
+  const tmpEmpty = path.resolve(__dirname, "../captures/empty_test_trace.txt");
+  fs.mkdirSync(path.dirname(tmpEmpty), { recursive: true });
+  fs.writeFileSync(tmpEmpty, "# empty comment only\n", "utf8");
+  try {
+    const emptyRes = spawnSync(process.execPath, [cli, tmpEmpty], { encoding: "utf8" });
+    assert.equal(emptyRes.status, 1);
+  } finally {
+    fs.rmSync(tmpEmpty, { force: true });
+  }
+});
+
+test("VernierEngine ignores non-finite UDP numeric fields without producing NaN", () => {
+  const engine = new VernierEngine();
+  engine.setMode("live_qemu");
+  engine.ingestLiveUdpPacket({ layer: "primary", handler_us: Number.POSITIVE_INFINITY });
+  const frame = engine.ingestLiveUdpPacket({
+    layer: "backup",
+    seq: "not-a-number",
+    rtt_us: "bad",
+    priority: "bad",
+    drift: "bad",
+    recovery_us: Number.POSITIVE_INFINITY,
+    verdict: "NOMINAL",
+  });
+  assert.ok(Number.isFinite(frame.backupRttUs));
+  assert.ok(Number.isFinite(frame.activePriority));
+  assert.ok(Number.isFinite(frame.drift));
+  assert.equal(frame.integrity.auditor, "PASS");
+});

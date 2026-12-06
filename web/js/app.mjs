@@ -517,9 +517,15 @@ if (els.btnCaptureLive) {
       if (!res.ok) throw new Error(data.error || "Capture failed");
       if (data.audit) {
         renderAudit(data.audit);
-        selectViewMode("swimlane");
+        setGraticuleView("swimlane");
         selectFolio("log");
         markLabStepById("step-swimlane");
+      } else {
+        selectFolio("log");
+        if (els.dropwellStatus) {
+          els.traceDropwell.dataset.state = data.error ? "error" : "ready";
+          els.dropwellStatus.textContent = data.error || "Captured .kev (SDP decode unavailable)";
+        }
       }
     } catch (err) {
       selectFolio("log");

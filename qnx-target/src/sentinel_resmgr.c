@@ -47,7 +47,7 @@ static atomic_uint g_reset_epoch = 0;
 static atomic_int  g_running     = 1;
 static atomic_int  g_aps_active  = 0;
 #ifdef VERNIER_HAS_APS
-static int         g_aps_hog_id  = -1;
+static atomic_int  g_aps_hog_id  = -1;
 #endif
 
 static uint64_t    g_cycles_per_sec = 1000000000ULL;
@@ -94,31 +94,59 @@ static void init_aps_partitions(void) {
         return;
     }
 
+    int crit_id = -1;
     sched_aps_create_parms crit;
     APS_INIT_DATA(&crit);
     crit.name = "vernier_crit";
     crit.budget_percent = 70;
     crit.critical_budget_ms = 5;
     if (SchedCtl(SCHED_APS_CREATE_PARTITION, &crit, sizeof(crit)) == EOK) {
-        sched_aps_join_parms join;
-        APS_INIT_DATA(&join);
-        join.id = crit.id;
-        join.pid = 0;
-        join.tid = 0;
-        SchedCtl(SCHED_APS_JOIN_PARTITION, &join, sizeof(join));
+        crit_id = crit.id;
+    } else {
+        sched_aps_lookup_parms lk;
+        APS_INIT_DATA(&lk);
+        lk.name = "vernier_crit";
+        if (SchedCtl(SCHED_APS_LOOKUP, &lk, sizeof(lk)) == EOK) {
+            crit_id = lk.id;
+        }
     }
 
+    int joined_crit = 0;
+    if (crit_id >= 0) {
+        sched_aps_join_parms join;
+        APS_INIT_DATA(&join);
+        join.id = crit_id;
+        join.pid = 0;
+        join.tid = 0;
+        if (SchedCtl(SCHED_APS_JOIN_PARTITION, &join, sizeof(join)) == EOK) {
+            joined_crit = 1;
+        }
+    }
+
+    int hog_id = -1;
     sched_aps_create_parms hog;
     APS_INIT_DATA(&hog);
     hog.name = "vernier_hog";
     hog.budget_percent = 20;
     hog.critical_budget_ms = 0;
     if (SchedCtl(SCHED_APS_CREATE_PARTITION, &hog, sizeof(hog)) == EOK) {
-        g_aps_hog_id = hog.id;
+        hog_id = hog.id;
+    } else {
+        sched_aps_lookup_parms lk;
+        APS_INIT_DATA(&lk);
+        lk.name = "vernier_hog";
+        if (SchedCtl(SCHED_APS_LOOKUP, &lk, sizeof(lk)) == EOK) {
+            hog_id = lk.id;
+        }
+    }
+    if (hog_id >= 0) {
+        atomic_store(&g_aps_hog_id, hog_id);
     }
 
-    atomic_store(&g_aps_active, 1);
-    printf("[VERNIER] QNX Adaptive Partitioning active (vernier_crit=70%%, vernier_hog=20%%)\n");
+    if (joined_crit) {
+        atomic_store(&g_aps_active, 1);
+        printf("[VERNIER] QNX Adaptive Partitioning active (vernier_crit=70%%, vernier_hog=20%%)\n");
+    }
 #endif
 }
 
@@ -208,10 +236,11 @@ static void *cpu_starvation_worker(void *arg) {
     struct sched_param sp = { .sched_priority = 22 };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
 #ifdef VERNIER_HAS_APS
-    if (g_aps_hog_id >= 0) {
+    int hog_id = atomic_load(&g_aps_hog_id);
+    if (hog_id >= 0) {
         sched_aps_join_parms join;
         APS_INIT_DATA(&join);
-        join.id = g_aps_hog_id;
+        join.id = hog_id;
         join.pid = 0;
         join.tid = 0;
         SchedCtl(SCHED_APS_JOIN_PARTITION, &join, sizeof(join));
@@ -638,6 +667,10 @@ int main(int argc, char **argv) {
     g_host_addr.sin_port   = htons(VERNIER_TELEMETRY_PORT);
     inet_pton(AF_INET, host_ip, &g_host_addr.sin_addr);
 
+    /* Initialize optional QNX APS partitions BEFORE spawning worker threads
+     * so cpu_starvation_worker always sees g_aps_hog_id cleanly. */
+    init_aps_partitions();
+
     pthread_t t_low, t_hog, t_udp;
     pthread_create(&t_low, NULL, low_prio_contender, NULL);
     pthread_create(&t_hog, NULL, cpu_starvation_worker, NULL);
@@ -676,10 +709,8 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    /* Create lock-free SPSC shared memory ring and optional QNX APS partitions
-     * BEFORE procmgr_ability() locks pathspace. */
+    /* Create lock-free SPSC shared memory ring BEFORE procmgr_ability() locks pathspace. */
     init_shm_ring();
-    init_aps_partitions();
 
     /* Least-privilege QNX 8.0 sandboxing: lock out further pathspace mutations
      * after /dev/sentinel attach while retaining priority & trace abilities. */

@@ -399,7 +399,7 @@ export function buildIpcGraph(events) {
  * Audit a full QNX `traceprinter` capture and return independent verification proof.
  */
 export function auditQnxTrace(traceText, options = {}) {
-  const slaUs = options.slaUs ?? SLA_DEADLINE_US;
+  const slaUs = Number.isFinite(options.slaUs) && options.slaUs > 0 ? options.slaUs : SLA_DEADLINE_US;
   const lines = traceText.split(/\r?\n/);
   const events = [];
 

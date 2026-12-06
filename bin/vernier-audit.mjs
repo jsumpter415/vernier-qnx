@@ -20,9 +20,21 @@ function parseArgs(argv) {
   const opts = { file: null, sla: SLA_DEADLINE_US, proofOut: null, json: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--sla" && argv[i + 1]) {
+    if (a === "--sla") {
+      if (i + 1 >= argv.length) {
+        console.error("ERROR: --sla requires a positive numeric value in microseconds");
+        process.exit(1);
+      }
       opts.sla = Number(argv[++i]);
-    } else if (a === "--proof-out" && argv[i + 1]) {
+      if (!Number.isFinite(opts.sla) || opts.sla <= 0) {
+        console.error(`ERROR: Invalid --sla value: ${argv[i]} (must be a positive number)`);
+        process.exit(1);
+      }
+    } else if (a === "--proof-out") {
+      if (i + 1 >= argv.length) {
+        console.error("ERROR: --proof-out requires a file path");
+        process.exit(1);
+      }
       opts.proofOut = argv[++i];
     } else if (a === "--json") {
       opts.json = true;
@@ -33,12 +45,15 @@ function parseArgs(argv) {
   return opts;
 }
 
-function renderHistogram(events, audit) {
+function renderHistogram(events, audit, slaUs) {
+  const b1 = Math.max(10, Math.round(slaUs * 0.2));
+  const b2 = Math.max(b1 + 10, Math.round(slaUs * 0.6));
+  const b3 = Math.round(slaUs);
   const buckets = [
-    { label: "  0–50 µs ", min: 0, max: 50, count: 0 },
-    { label: " 50–150 µs", min: 50, max: 150, count: 0 },
-    { label: "150–250 µs", min: 150, max: 250, count: 0 },
-    { label: "  >250 µs ", min: 250, max: Infinity, count: 0 },
+    { label: `0–${b1} µs`.padStart(10), min: 0, max: b1, count: 0 },
+    { label: `${b1}–${b2} µs`.padStart(10), min: b1, max: b2, count: 0 },
+    { label: `${b2}–${b3} µs`.padStart(10), min: b2, max: b3, count: 0 },
+    { label: `>${b3} µs`.padStart(10), min: b3, max: Infinity, count: 0 },
   ];
 
   // Collect measured latency markers from events
@@ -79,6 +94,10 @@ if (!fs.existsSync(fullPath)) {
 
 const text = fs.readFileSync(fullPath, "utf8");
 const audit = auditQnxTrace(text, { slaUs: opts.sla });
+if (audit.eventCount === 0) {
+  console.error(`ERROR: No parseable QNX traceprinter events found in ${fullPath}`);
+  process.exit(1);
+}
 const proof = buildVerificationProof(
   { mode: "ci_audit", clockCyclesHz: 1000000000, latest: { backupRttUs: audit.p50Us } },
   audit
@@ -106,7 +125,7 @@ if (opts.json) {
   console.log(` SHA-256    : ${proof.sha256}`);
   console.log("------------------------------------------------------------");
   console.log(" Microsecond Distribution:");
-  console.log(renderHistogram(audit.events, audit));
+  console.log(renderHistogram(audit.events, audit, opts.sla));
   console.log("============================================================");
 }
 

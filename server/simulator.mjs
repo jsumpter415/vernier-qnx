@@ -132,7 +132,7 @@ export class VernierEngine {
 
     // Buffer primary handler timing; emit unified frame on backup peer reply to prevent CH2 sawtooth
     if (packet.layer === "primary") {
-      if (typeof packet.handler_us === "number") {
+      if (typeof packet.handler_us === "number" && Number.isFinite(packet.handler_us) && packet.handler_us >= 0) {
         this.lastPrimaryHandlerUs = Number(packet.handler_us.toFixed(2));
       }
       return null;
@@ -147,7 +147,7 @@ export class VernierEngine {
     const drift = Number.isFinite(rawDrift) ? rawDrift : 0;
     const verdict = packet.verdict || "NOMINAL";
 
-    if (typeof packet.recovery_us === "number" && packet.recovery_us > 0) {
+    if (typeof packet.recovery_us === "number" && Number.isFinite(packet.recovery_us) && packet.recovery_us > 0) {
       this.faults.kill = false;
       const recUs = Number(packet.recovery_us.toFixed(2));
       if (recUs !== this.lastRecoveryUs) {
@@ -194,7 +194,12 @@ export class VernierEngine {
       shmSpeedupRatio,
       linuxRttUs: liveLinuxConnected ? this.lastLinuxRttUs : null,
       drift: Number(drift.toFixed(5)),
-      activePriority: Number(packet.priority ?? (this.latched ? 40 : 30)),
+      activePriority:
+        typeof packet.priority === "number" && Number.isFinite(packet.priority)
+          ? packet.priority
+          : this.latched
+          ? 40
+          : 30,
       cpuLoadPct: this.faults.cpu ? 94 : 14,
       verdict,
       pulseFired: verdict !== "NOMINAL",
@@ -332,7 +337,10 @@ export class VernierEngine {
     }
     const backupStatus = this.latched ? "AUTHORITY" : "ARMED";
     const auditorStatus =
-      data.verdict !== "NOMINAL" || data.backupRttUs > SLA_DEADLINE_US || data.drift > DRIFT_LIMIT || this.faults.kill
+      data.verdict !== "NOMINAL" ||
+      data.backupRttUs > SLA_DEADLINE_US ||
+      data.drift > DRIFT_LIMIT ||
+      (data.source !== "live_qemu" && this.faults.kill)
         ? "VERIFIED_CATCH"
         : "PASS";
 
