@@ -1,0 +1,6 @@
+# Ignore large raw kernel captures and OS clutter
+captures/*.kev
+captures/*.trace.txt
+node_modules/
+.DS_Store
+*.log

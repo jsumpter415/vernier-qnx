@@ -1,0 +1,21 @@
+# Official QNX SDP 8.0 Linux Host Tools container for macOS (Apple Silicon via Rosetta / amd64)
+# Mount your host ~/qnx800 (installed via QNX Software Center with Linux Host Tools) at /root/qnx800
+FROM --platform=linux/amd64 ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    file \
+    git \
+    make \
+    openssh-client \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV QNX_HOST=/root/qnx800/host/linux/x86_64
+ENV QNX_TARGET=/root/qnx800/target/qnx
+ENV PATH="${QNX_HOST}/usr/bin:${PATH}"
+
+WORKDIR /workspace
+CMD ["/bin/bash"]

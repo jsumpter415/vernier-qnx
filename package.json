@@ -1,0 +1,18 @@
+{
+  "name": "vernier-qnx",
+  "version": "1.0.0",
+  "description": "VERNIER — Tri-Layer QNX 8.0 Microsecond Mutual-Watchdog, Kernel Flight Recorder, and Fault-Injection Workbench",
+  "type": "module",
+  "scripts": {
+    "start": "node server/server.mjs",
+    "test": "node --test tests/verifier.test.mjs",
+    "qnx:install": "bash qnx-target/scripts/install-qnx-sdp.sh",
+    "qnx:build": "bash qnx-target/scripts/build-qnx.sh",
+    "qnx:qemu": "bash qnx-target/scripts/run-qemu.sh",
+    "qnx:trace": "bash qnx-target/scripts/capture-trace.sh"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

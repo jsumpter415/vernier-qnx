@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VERNIER — QNX 8.0 Microsecond Mutual-Watchdog & Flight Recorder</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Space+Grotesk:wght@600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles/tokens.css" />
+  <link rel="stylesheet" href="/styles/instrument.css" />
+</head>
+<body>
+  <div class="rack-shell">
+    <!-- LEFT CONTROL BAY: Fixed 280px Anodized Rack -->
+    <aside class="control-bay" aria-label="Target Control and Fault Injection Rack">
+      <section class="rack-shelf" aria-labelledby="shelf-link-heading">
+        <h1 class="instrument-title">VERNIER</h1>
+        <p class="instrument-subtitle">QNX 8.0 · 500µs Mutual Watchdog</p>
+
+        <h2 id="shelf-link-heading" class="shelf-heading">
+          <span>Target Link</span>
+          <span id="clock-hz" class="clock-readout">1.000 GHz</span>
+        </h2>
+
+        <div class="mode-rack" role="group" aria-label="Telemetry source">
+          <button id="btn-mode-replay" type="button" class="bezel-btn" aria-pressed="true">
+            Trace Replay
+          </button>
+          <button id="btn-mode-live" type="button" class="bezel-btn" aria-pressed="false">
+            QNX QEMU
+          </button>
+        </div>
+
+        <div id="annunciator" class="annunciator" data-state="nominal" role="status" aria-live="polite">
+          <span class="annunciator-lamp">
+            <span class="lamp-dot" aria-hidden="true"></span>
+            <span id="annunciator-text">NOMINAL LOCK</span>
+          </span>
+          <span id="catch-badge" class="clock-readout">SLA 250µs</span>
+        </div>
+      </section>
+
+      <section class="rack-shelf" aria-labelledby="shelf-integrity-heading">
+        <h2 id="shelf-integrity-heading" class="shelf-heading">
+          <span>Tri-Layer Integrity</span>
+          <span id="bus-delta" class="clock-readout">Δ 0.0µs</span>
+        </h2>
+
+        <div class="integrity-stack">
+          <div id="plate-primary" class="layer-plate" data-status="LOCKED">
+            <span class="layer-name">1 · /dev/sentinel</span>
+            <span id="status-primary" class="layer-status">LOCKED</span>
+          </div>
+          <div id="plate-backup" class="layer-plate" data-status="ARMED">
+            <span class="layer-name">2 · BACKUP PEER</span>
+            <span id="status-backup" class="layer-status">ARMED</span>
+          </div>
+          <div id="plate-auditor" class="layer-plate" data-status="PASS">
+            <span class="layer-name">3 · KERNEL AUDITOR</span>
+            <span id="status-auditor" class="layer-status">PASS</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="rack-shelf" aria-labelledby="shelf-fault-heading">
+        <h2 id="shelf-fault-heading" class="shelf-heading">
+          <span>Fault-Injection Bank</span>
+          <span>GUARDED</span>
+        </h2>
+
+        <div class="fault-bank">
+          <label class="fault-row" for="sw-cpu" data-fault="cpu" data-armed="false">
+            <span class="fault-meta">
+              <span class="fault-label">CPU Starvation</span>
+              <span class="fault-sub">SCHED_FIFO prio=22 hog</span>
+            </span>
+            <input id="sw-cpu" class="mech-switch" type="checkbox" switch role="switch" />
+          </label>
+
+          <label class="fault-row" for="sw-prio" data-fault="prio" data-armed="false">
+            <span class="fault-meta">
+              <span class="fault-label">Priority Inversion</span>
+              <span class="fault-sub">Contend shared bus mutex</span>
+            </span>
+            <input id="sw-prio" class="mech-switch" type="checkbox" switch role="switch" />
+          </label>
+
+          <label class="fault-row" for="sw-drift" data-fault="drift" data-armed="false">
+            <span class="fault-meta">
+              <span class="fault-label">Course Drift</span>
+              <span class="fault-sub">+0.085 rad trajectory slip</span>
+            </span>
+            <input id="sw-drift" class="mech-switch" type="checkbox" switch role="switch" />
+          </label>
+
+          <label class="fault-row" for="sw-kill" data-fault="kill" data-armed="false">
+            <span class="fault-meta">
+              <span class="fault-label">Kill Primary</span>
+              <span class="fault-sub">Abrupt _exit(99) fault</span>
+            </span>
+            <input id="sw-kill" class="mech-switch" type="checkbox" switch role="switch" />
+          </label>
+        </div>
+
+        <button id="btn-reset-latch" type="button" class="bezel-btn bezel-btn--amber">
+          Reset Watchdog Latch
+        </button>
+      </section>
+    </aside>
+
+    <!-- CENTER MAIN GRATICULE: Phosphor Storage Oscilloscope -->
+    <main class="scope-bay" aria-label="Phosphor Oscilloscope Graticule">
+      <div class="scope-bezel-top">
+        <div class="channel-legend">
+          <span class="ch-tag"><span class="ch-swatch ch-swatch--ch1"></span>CH1 · Primary MsgSend/Reply (µs)</span>
+          <span class="ch-tag"><span class="ch-swatch ch-swatch--ch2"></span>CH2 · Backup Peer RTT &amp; Pulse</span>
+          <span class="ch-tag"><span class="ch-swatch ch-swatch--ch3"></span>CH3 · QNX Priority Rail (10–40)</span>
+        </div>
+        <span id="cursor-hint" class="clock-readout">SCRUB GRATICULE FOR Δt VERNIER CURSOR</span>
+      </div>
+
+      <div class="scope-viewport" id="scope-viewport">
+        <canvas
+          id="scope-canvas"
+          class="scope-canvas"
+          tabindex="0"
+          aria-label="Real-time QNX 8.0 microsecond oscilloscope. Use left and right arrow keys to scrub the vernier cursor."
+        ></canvas>
+      </div>
+
+      <div class="scope-bezel-bottom">
+        <div class="vernier-readout">
+          <div class="readout-cell">
+            <span class="readout-key">Vernier Δt</span>
+            <span id="val-rtt" class="readout-val">0.00 µs</span>
+          </div>
+          <div class="readout-cell">
+            <span class="readout-key">Course Drift</span>
+            <span id="val-drift" class="readout-val">0.0000 rad</span>
+          </div>
+          <div class="readout-cell">
+            <span class="readout-key">QNX Priority</span>
+            <span id="val-prio" class="readout-val">PRIO 30</span>
+          </div>
+          <div class="readout-cell">
+            <span class="readout-key">Peak / SLA</span>
+            <span id="val-peak" class="readout-val">0.0 / 250 µs</span>
+          </div>
+        </div>
+
+        <div class="scope-actions">
+          <button id="btn-freeze" type="button" class="bezel-btn" aria-pressed="false">
+            Freeze Sweep
+          </button>
+          <button id="btn-audit-sample" type="button" class="bezel-btn">
+            Audit .kev Trace
+          </button>
+        </div>
+      </div>
+    </main>
+
+    <!-- RIGHT MARGIN INSPECTION FOLIO: Notched Index Tabs -->
+    <aside class="folio-bay" aria-label="Kernel Ledger and QNX Codelab Folio">
+      <div class="folio-tabs" role="tablist" aria-label="Folio sheets">
+        <button
+          id="tab-log"
+          class="notched-tab"
+          type="button"
+          role="tab"
+          aria-selected="true"
+          aria-controls="sheet-log"
+        >
+          LOG
+        </button>
+        <button
+          id="tab-lab"
+          class="notched-tab"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          aria-controls="sheet-lab"
+        >
+          LAB
+        </button>
+      </div>
+
+      <section id="sheet-log" class="folio-sheet" role="tabpanel" aria-labelledby="tab-log">
+        <div class="audit-strip" aria-live="polite">
+          <span class="shelf-heading">
+            <span>QNX traceprinter Audit</span>
+            <span id="audit-samples">0 IPC</span>
+          </span>
+          <span id="audit-verdict" class="audit-verdict" data-warn="false">LOADING...</span>
+          <span id="audit-metrics" class="clock-readout">p50: — · p99: — · Pulses: 0</span>
+        </div>
+
+        <h2 class="shelf-heading">
+          <span>Microkernel Event Ledger</span>
+          <span>LIVE</span>
+        </h2>
+        <ul id="ledger-list" class="ledger-list"></ul>
+      </section>
+
+      <section id="sheet-lab" class="folio-sheet" role="tabpanel" aria-labelledby="tab-lab" hidden>
+        <h2 class="shelf-heading">
+          <span>QNX Everywhere Codelab</span>
+          <span id="lab-progress">0 / 5</span>
+        </h2>
+        <div id="codelab-container"></div>
+      </section>
+    </aside>
+  </div>
+
+  <script type="module" src="/js/app.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+# VERNIER — Devpost Submission & 2-Minute Demo Script
+
+## Project Title
+**VERNIER**
+
+## Tagline (max 120 chars)
+Tri-layer QNX 8.0 microsecond mutual-watchdog, kernel trace flight recorder, and interactive fault-injection codelab.
+
+## Target Category & Bonus Prizes
+- **Primary Category:** Best of Developer Tooling & Host Tools
+- **Bonus 1:** Best use of QNX-specific Technologies
+- **Bonus 2:** Best Codelab / Tutorial (`CODELAB.md` + embedded interactive `LAB` folio)
+
+---
+
+## Inspiration
+QNX Neutrino 8.0 powers systems where a missed microsecond deadline is a physical failure—robotics, medical devices, and 275M+ vehicles. Yet verifying that real-time processes stay on course without silently slipping usually means juggling raw `tracelogger` captures inside legacy Eclipse-based tooling, with no easy way to actively *attack* your own QNX target and prove your fail-safes actually catch faults in microseconds.
+
+## What It Does
+**VERNIER** is a three-layer mutual-verification system where each layer checks the others so nothing can slip off course undetected:
+1. **Layer 1 — QNX 8.0 Mutual-Watchdog Core (`qnx-target/`):** A native QNX Resource Manager (`/dev/sentinel`, `SCHED_FIFO` priority 30) paired with a higher-priority Backup Watchdog Peer (`SCHED_FIFO` priority 40) communicating every `500µs` via synchronous `MsgSendvs` / `MsgReply` and non-blocking `MsgSendPulse` failover triggers, timestamped with `ClockCycles()` and stamped directly into QNX's kernel trace buffer via `TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, ...)`.
+2. **Layer 2 — Independent Kernel Flight Recorder & `traceprinter` Auditor (`server/`):** A zero-dependency host server that receives live UDP microsecond telemetry from QNX 8.0 and independently parses raw QNX `traceprinter` output (`COMM`, `THREAD`, `USREVENT`, `TRACE_CYCLES_PER_SEC`) to audit `p50`/`p99` IPC latency, SLA breaches, priority boosts, and failover pulses.
+3. **Layer 3 — Phosphor Oscilloscope Workbench & QNX Everywhere Codelab (`web/` + `CODELAB.md`):** An avionics flight-test rack UI with guarded fault-injection switches (**CPU Starvation**, **Priority Inversion**, **Course Drift**, **Kill Primary**), a 3-channel 10×8 oscilloscope graticule with a draggable Vernier `Δt` cursor, and a 5-step interactive Codelab.
+
+## How We Built It & Evidence of QNX 8.0 Use
+- **Cross-compiled on macOS for QNX 8.0 (`x86_64` & `aarch64le`)** using QNX SDP 8.0 Linux Host Tools (`qcc -Vgcc_ntox86_64` / `-Vgcc_ntoaarch64le`) inside a repeatable `linux/amd64` Docker container (`qnx-target/scripts/build-qnx.sh`).
+- **Built & booted a live 582 MB QNX 8.0.0 QEMU image** (`mkqnximage`) running `procnto-smp-instr`, with `/dev/sentinel` (`sentinel_resmgr`), `backup_watchdog`, and `vernier-fault` baked in.
+- **Verified with a real QNX 8.0 `tracelogger -w` capture:** Recorded a 1.9 MB live `.kev` trace (110,011 `traceprinter` lines, 53,375 parsed kernel events, 1,344 `MsgSend → MsgReply` IPC round-trips, **7–13µs** `/dev/sentinel` handler time, 542 native `MsgSendPulse` failovers). A 20 KB authentic slice is included in `server/fixtures/real_qnx8_trace.txt`.
+- **Zero-dependency Node.js + vanilla HTML/CSS/Canvas:** No framework bloat—runs immediately with `npm test && npm start`.
+
+## Challenges We Ran Into
+- **macOS QNX 8.0 host workflow:** QNX SDP 8.0 host tools target Linux/Windows, so we scripted a reproducible Colima/Docker `linux/amd64` pipeline with pinned hostname/MAC for license persistence and compact `mkqnximage` builds.
+- **Real `.kev` trace validation caught a real IPC bug:** Decoding our live QNX 8.0 `tracelogger` capture immediately exposed a `resmgr_msgread` offset mismatch (`0` vs `sizeof(io_msg_t)`), proving the value of pairing real kernel traces with host verification.
+
+## Built With
+`qnx`, `qnx-8.0`, `c`, `posix`, `qemu`, `docker`, `nodejs`, `html5-canvas`, `css`
+
+---
+
+## 2-Minute Demo Video Shot List
+- **0:00–0:20 (The Hook):** Show live QNX 8.0 running in QEMU alongside **VERNIER** (`http://127.0.0.1:4800`). Explain the problem: proving hard real-time processes stay on course without silent slips.
+- **0:20–0:45 (Nominal Lock & Codelab):** Point out the 3-channel phosphor oscilloscope (`CH1 /dev/sentinel`, `CH2 Backup Peer RTT`, `CH3 QNX Priority Rail 10–40`) and the `250µs` amber SLA hairline. Toggle the `LAB` notched tab to show the embedded 5-step QNX Everywhere Codelab.
+- **0:45–1:25 (Live Fault Injection):**
+  1. Flip **CPU Starvation** (`prio=22` hog) → show QNX `SCHED_FIFO` keeps `prio=30/40` locked below SLA.
+  2. Flip **Course Drift** → watch the Annunciator instantly trip amber (`FAILOVER_COURSE_DRIFT`), `BACKUP PEER` assume `AUTHORITY`, and `CH3` step to `PRIO 40`.
+  3. Click **Freeze Sweep** and scrub the **Vernier `Δt` Cursor** onto the amber pulse to read the exact microsecond catch time.
+  4. Click **Reset Watchdog Latch**, then flip **Kill Primary** (`_exit(99)`) → instant `FAILOVER_PRIMARY_DEAD` catch.
+- **1:25–1:55 (Real QNX 8.0 `.kev` Proof):** Click **Audit .kev Trace** and show the `traceprinter` audit verdict + `server/fixtures/real_qnx8_trace.txt` (`53,375` real QNX 8.0 kernel events, `7–13µs` handler execution).
+- **1:55–2:05 (Wrap):** Show `npm test` passing and the GitHub repo URL.
