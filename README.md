@@ -48,7 +48,7 @@ npm start
    ```bash
    QNX_IMG=~/qnx800/quickstart/qnx800-qemu-aarch64.img npm run qnx:qemu
    ```
-5. Copy `qnx-target/build/x86_64/*` to the target, start `phoenix_supervisor` and `backup_watchdog`, and switch **VERNIER** to **QNX QEMU** mode.
+5. Copy `qnx-target/build/<ARCH>/*` (matching your QEMU target architecture: `x86_64` or `aarch64le`) to the target, start `phoenix_supervisor` and `backup_watchdog`, and switch **VERNIER** to **QNX QEMU** mode.
 6. Capture and audit a live kernel trace:
    ```bash
    npm run qnx:trace

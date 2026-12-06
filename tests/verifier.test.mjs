@@ -352,3 +352,44 @@ test("VernierEngine uses live Linux CFS UDP telemetry even in replay mode when c
   const frame = engine.step();
   assert.equal(frame.linuxRttUs, 3912.75);
 });
+
+test("VernierEngine preserves explicit shm_rtt_us=0 and clears faults.kill on Phoenix relock in live_qemu", () => {
+  const engine = new VernierEngine();
+  engine.setMode("live_qemu");
+  engine.setFault("kill", true);
+
+  const deadFrame = engine.ingestLiveUdpPacket({
+    layer: "backup",
+    seq: 840,
+    rtt_us: 22.0,
+    shm_rtt_us: 0.0,
+    drift: 0,
+    verdict: "FAILOVER_PRIMARY_DEAD",
+  });
+  assert.equal(deadFrame.shmRttUs, 0);
+  assert.equal(deadFrame.shmSpeedupRatio, 0);
+  assert.equal(deadFrame.integrity.primary, "OFFLINE");
+  assert.equal(deadFrame.linuxRttUs, null);
+
+  const relockFrame = engine.ingestLiveUdpPacket({
+    layer: "backup",
+    seq: 849,
+    rtt_us: 180.0,
+    shm_rtt_us: 2.0,
+    recovery_us: 24311.0,
+    drift: 0,
+    verdict: "NOMINAL",
+  });
+  assert.equal(engine.faults.kill, false);
+  assert.equal(relockFrame.integrity.primary, "LOCKED");
+  assert.equal(relockFrame.shmRttUs, 2);
+});
+
+test("parseTraceLine extracts recovery_us and ms on Phoenix markers", () => {
+  const relock = parseTraceLine(
+    't:0x1f00000 CPU:00 USREVENT :EVENT:11 STR:"VERNIER:PHOENIX_RELOCK seq=849 recovery_us=24311.00"',
+    1
+  );
+  assert.equal(relock.vernierTag, "PHOENIX_RELOCK");
+  assert.equal(relock.measuredUs, 24311);
+});

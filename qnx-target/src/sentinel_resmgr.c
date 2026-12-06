@@ -444,6 +444,9 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
     uint64_t rx_cyc  = now_cycles();
 
     if (subtype == VERNIER_MSG_INJECT_FAULT) {
+        if ((((iofunc_ocb_t *)ocb)->ioflag & _IO_FLAG_WR) == 0) {
+            return EACCES;
+        }
         vernier_fault_msg_t fmsg;
         if (resmgr_msgread(ctp, &fmsg, sizeof(fmsg), sizeof(io_msg_t)) < (int)sizeof(fmsg)) {
             return EINVAL;
@@ -460,7 +463,7 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
             if (fmsg.fault_mask & FAULT_KILL_PRIMARY) {
                 emit_trace_marker("PRIMARY_KILLED", atomic_load(&g_seq), 0.0);
                 MsgReply(ctp->rcvid, EOK, NULL, 0);
-                _exit(99); /* Hard abrupt exit so backup peer catches dead primary in µs */
+                _exit(VERNIER_KILL_EXIT_CODE); /* Hard abrupt exit so backup peer catches dead primary in µs */
             }
         } else {
             atomic_fetch_and(&g_fault_mask, ~fmsg.fault_mask);

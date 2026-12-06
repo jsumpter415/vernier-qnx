@@ -114,6 +114,7 @@ export class VernierEngine {
       if (recoveryUs !== null && Number.isFinite(recoveryUs)) {
         this.lastRecoveryUs = Number(recoveryUs.toFixed(2));
       }
+      this.faults.kill = false;
       const evLabel = packet.event || "respawn";
       const recStr =
         this.lastRecoveryUs !== null ? ` in ${(this.lastRecoveryUs / 1000).toFixed(2)}ms (${this.lastRecoveryUs}µs)` : "";
@@ -144,6 +145,7 @@ export class VernierEngine {
     const verdict = packet.verdict || "NOMINAL";
 
     if (typeof packet.recovery_us === "number" && packet.recovery_us > 0) {
+      this.faults.kill = false;
       const recUs = Number(packet.recovery_us.toFixed(2));
       if (recUs !== this.lastRecoveryUs) {
         this.lastRecoveryUs = recUs;
@@ -169,12 +171,17 @@ export class VernierEngine {
       this.latchCatchUs = null;
     }
 
-    const shmRttUs =
-      typeof packet.shm_rtt_us === "number" && Number.isFinite(packet.shm_rtt_us) && packet.shm_rtt_us > 0
-        ? Number(packet.shm_rtt_us.toFixed(2))
-        : 2.4;
+    const hasExplicitShm =
+      typeof packet.shm_rtt_us === "number" && Number.isFinite(packet.shm_rtt_us) && packet.shm_rtt_us >= 0;
+    const shmRttUs = hasExplicitShm
+      ? Number(packet.shm_rtt_us.toFixed(2))
+      : packet.shm_rtt_us === undefined
+      ? 2.4
+      : 0;
     const backupRounded = Number(rttUs.toFixed(2));
-    const shmSpeedupRatio = Number((backupRounded / Math.max(0.5, shmRttUs)).toFixed(1));
+    const shmSpeedupRatio =
+      shmRttUs > 0 ? Number((backupRounded / Math.max(0.5, shmRttUs)).toFixed(1)) : 0;
+    const liveLinuxConnected = Date.now() - this.lastLinuxPacketAt < 2000;
 
     const frame = this._buildFrame({
       seq,
@@ -182,7 +189,7 @@ export class VernierEngine {
       backupRttUs: backupRounded,
       shmRttUs,
       shmSpeedupRatio,
-      linuxRttUs: this.lastLinuxRttUs,
+      linuxRttUs: liveLinuxConnected ? this.lastLinuxRttUs : null,
       drift: Number(drift.toFixed(5)),
       activePriority: Number(packet.priority ?? (this.latched ? 40 : 30)),
       cpuLoadPct: this.faults.cpu ? 94 : 14,
@@ -305,11 +312,21 @@ export class VernierEngine {
 
   _buildFrame(data) {
     const tUs = this.seq * 500;
-    const primaryStatus = this.faults.kill
-      ? "OFFLINE"
-      : this.faults.drift || this.faults.prio
-      ? "FAULT"
-      : "LOCKED";
+    let primaryStatus;
+    if (data.source === "live_qemu") {
+      primaryStatus =
+        data.verdict === "FAILOVER_PRIMARY_DEAD"
+          ? "OFFLINE"
+          : data.verdict !== "NOMINAL"
+          ? "FAULT"
+          : "LOCKED";
+    } else {
+      primaryStatus = this.faults.kill
+        ? "OFFLINE"
+        : this.faults.drift || this.faults.prio
+        ? "FAULT"
+        : "LOCKED";
+    }
     const backupStatus = this.latched ? "AUTHORITY" : "ARMED";
     const auditorStatus =
       data.backupRttUs > SLA_DEADLINE_US || data.drift > DRIFT_LIMIT || this.faults.kill

@@ -57,7 +57,15 @@ export function parseTraceLine(rawLine, index = 0, cyclesPerSec = 1000000000) {
     tid: fields.tid ? Number(fields.tid) : null,
     priority: fields.priority ? Number(fields.priority) : fields.prio ? Number(fields.prio) : null,
     seq: fields.seq ? Number(fields.seq) : null,
-    measuredUs: fields.us ? Number(fields.us) : fields.rtt ? Number(fields.rtt.replace("us", "")) : null,
+    measuredUs: fields.us
+      ? Number(fields.us)
+      : fields.rtt
+      ? Number(fields.rtt.replace("us", ""))
+      : fields.recovery_us
+      ? Number(fields.recovery_us)
+      : fields.ms
+      ? Number((Number(fields.ms) * 1000).toFixed(2))
+      : null,
     vernierTag,
     raw: line,
   };
