@@ -24,6 +24,7 @@ export class VernierEngine {
     this.latchReason = null;
     this.latchCatchUs = null;
     this.lastLivePacketAt = 0;
+    this.lastPrimaryHandlerUs = 12.0;
 
     this.history = [];
     this.maxHistory = 240;
@@ -81,21 +82,35 @@ export class VernierEngine {
     this.lastLivePacketAt = Date.now();
     if (this.mode !== "live_qemu") return null;
 
+    // Buffer primary handler timing; emit unified frame on backup peer reply to prevent CH2 sawtooth
+    if (packet.layer === "primary") {
+      if (typeof packet.handler_us === "number") {
+        this.lastPrimaryHandlerUs = Number(packet.handler_us.toFixed(2));
+      }
+      return null;
+    }
+
     const seq = Number(packet.seq ?? ++this.seq);
     this.seq = Math.max(this.seq, seq);
-    const rttUs = Number(packet.rtt_us ?? packet.handler_us ?? 24);
+    const rttUs = Number(packet.rtt_us ?? 24);
     const drift = Number(packet.drift ?? 0);
-    const verdict = packet.verdict || (packet.status ? "FAILOVER_COURSE_DRIFT" : "NOMINAL");
+    const verdict = packet.verdict || "NOMINAL";
 
-    if (packet.latched || verdict !== "NOMINAL") {
+    if (verdict !== "NOMINAL") {
       this.latched = true;
       this.latchReason = verdict;
       this.latchCatchUs = Number(rttUs.toFixed(2));
+    } else if (packet.latched) {
+      this.latched = true;
+    } else {
+      this.latched = false;
+      this.latchReason = null;
+      this.latchCatchUs = null;
     }
 
     const frame = this._buildFrame({
       seq,
-      primaryUs: Number((packet.handler_us ?? rttUs * 0.65).toFixed(2)),
+      primaryUs: this.lastPrimaryHandlerUs,
       backupRttUs: Number(rttUs.toFixed(2)),
       drift: Number(drift.toFixed(5)),
       activePriority: Number(packet.priority ?? (this.latched ? 40 : 30)),
@@ -110,8 +125,9 @@ export class VernierEngine {
   }
 
   step() {
-    if (this.mode === "live_qemu" && Date.now() - this.lastLivePacketAt < 2000) {
-      return this.history[this.history.length - 1] ?? null;
+    // Never duplicate frames or silently fabricate replay frames in live_qemu mode
+    if (this.mode === "live_qemu") {
+      return null;
     }
 
     this.seq += 1;

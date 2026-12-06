@@ -85,7 +85,16 @@ export function auditQnxTrace(traceText, options = {}) {
     if (ev) events.push(ev);
   }
 
+  // Identify VERNIER PIDs from USREVENT markers so unrelated OS IPC/pulses aren't miscounted
+  const vernierPids = new Set();
+  for (const ev of events) {
+    if (ev.vernierTag && ev.pid !== null) {
+      vernierPids.add(ev.pid);
+    }
+  }
+
   const ipcLatenciesUs = [];
+  const handlerLatenciesUs = [];
   const anomalies = [];
   const pendingSends = new Map();
   let failoverPulses = 0;
@@ -97,22 +106,23 @@ export function auditQnxTrace(traceText, options = {}) {
       maxPrioritySeen = ev.priority;
     }
 
-    if (ev.eventClass === "COMM" && ev.eventName === "SND_MESSAGE") {
+    const isVernierPid = vernierPids.size === 0 || ev.pid === null || vernierPids.has(ev.pid);
+
+    if (ev.eventClass === "COMM" && ev.eventName === "SND_MESSAGE" && isVernierPid) {
       const key = `${ev.pid ?? 0}:${ev.tid ?? 0}`;
       pendingSends.set(key, ev.timeUs);
-    } else if (ev.eventClass === "COMM" && ev.eventName === "REPLY_MESSAGE") {
-      // Match most recent pending send
-      let matchedKey = null;
-      let startUs = null;
-      for (const [k, t0] of pendingSends.entries()) {
-        matchedKey = k;
-        startUs = t0;
-        break;
+    } else if (ev.eventClass === "COMM" && ev.eventName === "REPLY_MESSAGE" && isVernierPid) {
+      // Prefer exact PID match; fallback to oldest pending VERNIER send when server PID replies to client PID
+      const exactKey = `${ev.pid ?? 0}:${ev.tid ?? 0}`;
+      let matchedKey = pendingSends.has(exactKey) ? exactKey : null;
+      if (!matchedKey && pendingSends.size > 0) {
+        matchedKey = pendingSends.keys().next().value;
       }
-      if (matchedKey !== null && startUs !== null) {
+      if (matchedKey !== null) {
+        const startUs = pendingSends.get(matchedKey);
         pendingSends.delete(matchedKey);
         const rtt = Number((ev.timeUs - startUs).toFixed(2));
-        if (rtt >= 0) {
+        if (rtt >= 0 && rtt < 50000) {
           ipcLatenciesUs.push(rtt);
           if (rtt > slaUs) {
             anomalies.push({
@@ -126,7 +136,7 @@ export function auditQnxTrace(traceText, options = {}) {
           }
         }
       }
-    } else if (ev.eventClass === "COMM" && ev.eventName === "SND_PULSE") {
+    } else if (ev.eventClass === "COMM" && ev.eventName === "SND_PULSE" && isVernierPid) {
       failoverPulses++;
       anomalies.push({
         type: "WATCHDOG_PULSE",
@@ -137,7 +147,7 @@ export function auditQnxTrace(traceText, options = {}) {
       });
     }
 
-    if (ev.eventClass === "THREAD" && ev.eventName === "THPRIORITY") {
+    if (ev.eventClass === "THREAD" && ev.eventName === "THPRIORITY" && isVernierPid) {
       priorityBoosts++;
       anomalies.push({
         type: "PRIORITY_INHERITANCE",
@@ -150,7 +160,7 @@ export function auditQnxTrace(traceText, options = {}) {
 
     if (ev.vernierTag) {
       if (ev.measuredUs !== null && ev.vernierTag === "COURSE_OK") {
-        ipcLatenciesUs.push(ev.measuredUs);
+        handlerLatenciesUs.push(ev.measuredUs);
       }
       if (ev.vernierTag.startsWith("FAILOVER_") || ev.vernierTag === "COURSE_DRIFT" || ev.vernierTag === "PRIMARY_KILLED") {
         anomalies.push({
@@ -165,7 +175,8 @@ export function auditQnxTrace(traceText, options = {}) {
     }
   }
 
-  const sorted = [...ipcLatenciesUs].sort((a, b) => a - b);
+  const samples = ipcLatenciesUs.length ? ipcLatenciesUs : handlerLatenciesUs;
+  const sorted = [...samples].sort((a, b) => a - b);
   const percentile = (p) => {
     if (!sorted.length) return 0;
     const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
@@ -185,6 +196,7 @@ export function auditQnxTrace(traceText, options = {}) {
     verdict,
     eventCount: events.length,
     ipcSamples: sorted.length,
+    handlerSamples: handlerLatenciesUs.length,
     p50Us: percentile(50),
     p95Us: percentile(95),
     p99Us: percentile(99),

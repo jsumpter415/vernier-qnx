@@ -40,7 +40,7 @@ export const CODELAB_STEPS = [
     title: "Trap Silent Course Drift",
     targetFault: "drift",
     summary:
-      "Reset the latch, then arm COURSE DRIFT. Primary slips +0.085 rad past the 0.015 rad tolerance while still replying fast. Backup Peer validates the trajectory checksum and trips failover on the very next cycle.",
+      "Reset the latch, then arm COURSE DRIFT. Primary slips +0.085 rad past the 0.015 rad tolerance while still replying fast. Primary validates the request checksum and reports measured_drift; Backup Peer trips failover on the very next cycle.",
     command: "vernier-fault drift on",
     expected: "Sub-40µs catch with FAILOVER_COURSE_DRIFT stamped into the kernel log.",
   },

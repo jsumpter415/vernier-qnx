@@ -78,7 +78,9 @@ export class ScopeCanvas {
 
   setFrozen(frozen) {
     this.frozen = Boolean(frozen);
-    if (!this.frozen) {
+    if (this.frozen) {
+      this.frames = this.frames.slice();
+    } else {
       this.cursorIndex = null;
     }
     this.render();
@@ -227,19 +229,23 @@ export class ScopeCanvas {
     }
     ctx.restore();
 
-    // CH3: QNX Priority Rail (Step waveform)
+    // CH3: QNX Priority Rail (True horizontal-then-vertical step waveform)
     ctx.save();
     ctx.strokeStyle = "#D8E2DC";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
+    let prevY = null;
     for (let i = 0; i < count; i++) {
       const x = xAt(i);
       const prioNorm = Math.max(0, Math.min(1, (this.frames[i].activePriority - 10) / 30));
       const y = prioBottom - prioNorm * (prioBottom - prioTop - 16);
-      if (i === 0) ctx.moveTo(x, y);
-      else {
+      if (i === 0) {
+        ctx.moveTo(x, y);
+      } else {
+        ctx.lineTo(x, prevY);
         ctx.lineTo(x, y);
       }
+      prevY = y;
     }
     ctx.stroke();
     ctx.restore();

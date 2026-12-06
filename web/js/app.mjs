@@ -259,9 +259,19 @@ function connectStream() {
 
   es.addEventListener("state", (ev) => {
     const snap = JSON.parse(ev.data);
+    state.mode = snap.mode;
     state.faults = snap.faults;
+    els.btnReplay.setAttribute("aria-pressed", String(state.mode === "replay"));
+    els.btnLive.setAttribute("aria-pressed", String(state.mode === "live_qemu"));
     renderFaultSwitches();
-    renderIntegrity(snap.latest);
+    if (snap.latest) {
+      renderIntegrity({
+        ...snap.latest,
+        latched: snap.latched,
+        latchReason: snap.latchReason,
+        latchCatchUs: snap.latchCatchUs,
+      });
+    }
     renderLedger(snap.kernelLog);
   });
 

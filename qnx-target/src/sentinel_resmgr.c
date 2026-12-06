@@ -31,9 +31,10 @@
 
 #include "../include/vernier_proto.h"
 
-static atomic_uint g_fault_mask = FAULT_NONE;
-static atomic_uint g_seq        = 0;
-static atomic_int  g_running    = 1;
+static atomic_uint g_fault_mask  = FAULT_NONE;
+static atomic_uint g_seq         = 0;
+static atomic_uint g_reset_epoch = 0;
+static atomic_int  g_running     = 1;
 
 static uint64_t    g_cycles_per_sec = 1000000000ULL;
 static int         g_udp_sock       = -1;
@@ -139,6 +140,7 @@ static void *udp_fault_listener(void *arg) {
         buf[n] = '\0';
         if (strncmp(buf, "reset", 5) == 0) {
             atomic_store(&g_fault_mask, FAULT_NONE);
+            atomic_fetch_add(&g_reset_epoch, 1);
             emit_trace_marker("RESET_LATCH", atomic_load(&g_seq), 0.0);
         } else {
             uint32_t mask = FAULT_NONE;
@@ -146,6 +148,7 @@ static void *udp_fault_listener(void *arg) {
             else if (strncmp(buf, "prio", 4) == 0)  mask = FAULT_PRIORITY_INVERSION;
             else if (strncmp(buf, "drift", 5) == 0) mask = FAULT_COURSE_DRIFT;
             else if (strncmp(buf, "kill", 4) == 0)  mask = FAULT_KILL_PRIMARY;
+            if (mask == FAULT_NONE) continue;
 
             int enable = (strstr(buf, "off") == NULL);
             if (enable) {
@@ -178,6 +181,7 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
         }
         if (fmsg.action == 2) {
             atomic_store(&g_fault_mask, FAULT_NONE);
+            atomic_fetch_add(&g_reset_epoch, 1);
             emit_trace_marker("RESET_LATCH", atomic_load(&g_seq), 0.0);
         } else if (fmsg.action == 1) {
             atomic_fetch_or(&g_fault_mask, fmsg.fault_mask);
@@ -208,6 +212,9 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
             pthread_mutex_unlock(&g_shared_bus_lock);
         }
 
+        uint32_t expected_cksum = vernier_compute_checksum(req.seq, req.heading_rad, req.velocity_mps);
+        int cksum_bad = (req.checksum != expected_cksum);
+
         double expected_heading = sin((double)req.seq * 0.04) * 0.5;
         double actual_heading   = req.heading_rad;
         if (faults & FAULT_COURSE_DRIFT) {
@@ -218,12 +225,17 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
         uint64_t reply_cyc = now_cycles();
         double handler_us  = cycles_to_us(reply_cyc - rx_cyc);
 
+        uint32_t status = 0u;
+        if (cksum_bad) status = 2u;
+        else if (drift > VERNIER_DRIFT_LIMIT) status = 1u;
+
         vernier_course_reply_t rep = {
             .seq                  = req.seq,
-            .status               = (drift > VERNIER_DRIFT_LIMIT) ? 1u : 0u,
+            .status               = status,
+            .reset_epoch          = atomic_load(&g_reset_epoch),
+            .active_priority      = 30u,
             .rx_cycles            = rx_cyc,
             .reply_cycles         = reply_cyc,
-            .active_priority      = 30u,
             .expected_heading_rad = expected_heading,
             .measured_drift       = drift
         };

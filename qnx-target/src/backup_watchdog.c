@@ -32,6 +32,25 @@
 static atomic_int g_running = 1;
 static uint64_t g_cycles_per_sec = 1000000000ULL;
 
+#ifdef __QNX__
+/* Dedicated SCHED_FIFO prio-40 pulse consumer so failover_chid never overflows
+ * and real QNX REC_PULSE events are recorded by tracelogger. */
+static void *pulse_consumer_thread(void *arg) {
+    int chid = *(int *)arg;
+    struct sched_param sp = { .sched_priority = 40 };
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+
+    struct _pulse pulse;
+    while (atomic_load(&g_running)) {
+        int rcvid = MsgReceivePulse(chid, &pulse, sizeof(pulse), NULL);
+        if (rcvid == 0) {
+            if (pulse.code == _PULSE_CODE_DISCONNECT) break;
+        }
+    }
+    return NULL;
+}
+#endif
+
 static inline uint64_t now_cycles(void) {
 #ifdef __QNX__
     return ClockCycles();
@@ -53,6 +72,8 @@ static void handle_sigint(int sig) {
 
 int main(int argc, char **argv) {
     const char *host_ip = (argc > 1) ? argv[1] : VERNIER_DEFAULT_HOST_IP;
+    double sla_deadline_us = (argc > 2) ? atof(argv[2]) : (double)VERNIER_SLA_DEADLINE_US;
+    if (sla_deadline_us <= 0.0) sla_deadline_us = (double)VERNIER_SLA_DEADLINE_US;
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
 
@@ -64,6 +85,8 @@ int main(int argc, char **argv) {
 
     int failover_chid = ChannelCreate(_NTO_CHF_FIXED_PRIORITY);
     int failover_coid = ConnectAttach(0, 0, failover_chid, _NTO_SIDE_CHANNEL, 0);
+    pthread_t t_pulse;
+    pthread_create(&t_pulse, NULL, pulse_consumer_thread, &failover_chid);
 #endif
 
     int udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -79,13 +102,18 @@ int main(int argc, char **argv) {
     }
 
     uint32_t seq = 0;
+    uint32_t seen_reset_epoch = 0;
     int latched_failover = 0;
+    int prev_fault_state = 0;
 
-    printf("[VERNIER-BACKUP] Armed at SCHED_FIFO prio=40 (SLA=%uµs, cadence=%uµs)\n",
-           VERNIER_SLA_DEADLINE_US, VERNIER_CYCLE_PERIOD_US);
+    printf("[VERNIER-BACKUP] Armed at SCHED_FIFO prio=40 (SLA=%.0fµs, cadence=%uµs)\n",
+           sla_deadline_us, VERNIER_CYCLE_PERIOD_US);
 
     while (atomic_load(&g_running)) {
         seq++;
+        if (fd < 0 && (seq % 100 == 0)) {
+            fd = open(VERNIER_DEVICE_PATH, O_RDWR);
+        }
         double nominal_heading = sin((double)seq * 0.04) * 0.5;
         uint64_t t0 = now_cycles();
 
@@ -125,6 +153,12 @@ int main(int argc, char **argv) {
         uint64_t t1 = now_cycles();
         double rtt_us = cycles_to_us(t1 - t0);
 
+        if (ipc_ok && rep.reset_epoch != seen_reset_epoch) {
+            seen_reset_epoch = rep.reset_epoch;
+            latched_failover = 0;
+            prev_fault_state = 0;
+        }
+
         const char *verdict = "NOMINAL";
         int pulse_code = 0;
 
@@ -132,7 +166,7 @@ int main(int argc, char **argv) {
             verdict = "FAILOVER_PRIMARY_DEAD";
             pulse_code = VERNIER_PULSE_FAILOVER;
             latched_failover = 1;
-        } else if (rtt_us > (double)VERNIER_SLA_DEADLINE_US) {
+        } else if (rtt_us > sla_deadline_us) {
             verdict = "FAILOVER_DEADLINE_MISS";
             pulse_code = VERNIER_PULSE_DEADLINE;
             latched_failover = 1;
@@ -143,13 +177,16 @@ int main(int argc, char **argv) {
         }
 
 #ifdef __QNX__
-        if (pulse_code != 0) {
+        /* Fire MsgSendPulse & TraceEvent on rising-edge fault transitions so
+         * tracelogger stays clean and pulse queues never saturate. */
+        if (pulse_code != 0 && !prev_fault_state) {
             MsgSendPulse(failover_coid, 40, pulse_code, (int)seq);
             char ev[96];
             snprintf(ev, sizeof(ev), "VERNIER:%s seq=%u rtt=%.2fus", verdict, seq, rtt_us);
             TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, 11, ev);
         }
 #endif
+        prev_fault_state = (pulse_code != 0);
 
         char telemetry[384];
         snprintf(telemetry, sizeof(telemetry),

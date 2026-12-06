@@ -10,7 +10,13 @@ set -euo pipefail
 #   QNX_IMG=/path/to/qnx800-quickstart.img bash qnx-target/scripts/run-qemu.sh
 
 QNX_IMG="${QNX_IMG:-$HOME/qnx/vernier-vm/output/disk-qemu}"
-QEMU_ARCH="${QEMU_ARCH:-x86_64}"
+if [[ -z "${QEMU_ARCH:-}" ]]; then
+  if [[ "${QNX_IMG}" == *"aarch64"* ]]; then
+    QEMU_ARCH="aarch64"
+  else
+    QEMU_ARCH="x86_64"
+  fi
+fi
 
 if [[ "${QEMU_ARCH}" == "aarch64" ]]; then
   QEMU_BIN="qemu-system-aarch64"

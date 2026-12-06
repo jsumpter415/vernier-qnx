@@ -60,10 +60,11 @@ typedef struct {
 /* Reply carrying microsecond verification proof */
 typedef struct {
     uint32_t seq;
-    uint32_t status;         /* 0 = NOMINAL, 1 = DRIFT, 2 = DEADLINE_MISS, 3 = FAILOVER */
+    uint32_t status;         /* 0 = NOMINAL, 1 = DRIFT, 2 = CHECKSUM_FAIL */
+    uint32_t reset_epoch;    /* Incremented on reset so backup peer clears latch */
+    uint32_t active_priority;
     uint64_t rx_cycles;
     uint64_t reply_cycles;
-    uint32_t active_priority;
     double   expected_heading_rad;
     double   measured_drift;
 } vernier_course_reply_t;

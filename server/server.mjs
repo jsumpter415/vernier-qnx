@@ -18,7 +18,9 @@ import { VernierEngine } from "./simulator.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.resolve(__dirname, "../web");
+const REAL_TRACE_PATH = path.resolve(__dirname, "./fixtures/real_qnx8_trace.txt");
 const SAMPLE_TRACE_PATH = path.resolve(__dirname, "./fixtures/sample_qnx8_trace.txt");
+const DEFAULT_TRACE_PATH = fs.existsSync(REAL_TRACE_PATH) ? REAL_TRACE_PATH : SAMPLE_TRACE_PATH;
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -56,7 +58,8 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
   const engine = new VernierEngine();
   const sseClients = new Set();
 
-  let lastAudit = auditQnxTrace(fs.readFileSync(SAMPLE_TRACE_PATH, "utf8"));
+  let lastAudit = auditQnxTrace(fs.readFileSync(DEFAULT_TRACE_PATH, "utf8"));
+  let pendingLiveFrame = null;
 
   const broadcast = (eventName, payload) => {
     const msg = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -69,9 +72,10 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
     }
   };
 
-  // 20 Hz UI sweep cadence (each tick advances QNX mutual-check sequence)
+  // 20 Hz UI sweep cadence (throttles 2 kHz live QNX UDP frames cleanly)
   const timer = setInterval(() => {
-    const frame = engine.step();
+    const frame = engine.mode === "live_qemu" ? pendingLiveFrame : engine.step();
+    pendingLiveFrame = null;
     if (frame && sseClients.size > 0) {
       broadcast("frame", {
         frame,
@@ -89,11 +93,7 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
         const packet = JSON.parse(buf.toString("utf8").trim());
         const frame = engine.ingestLiveUdpPacket(packet);
         if (frame) {
-          broadcast("frame", {
-            frame,
-            faults: engine.faults,
-            kernelLog: engine.kernelLog.slice(0, 12),
-          });
+          pendingLiveFrame = frame;
         }
       } catch {
         // Ignore malformed UDP datagrams
@@ -132,6 +132,8 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
         } else if (body.fault) {
           const ok = engine.setFault(body.fault, body.active);
           if (!ok) return sendJson(res, 400, { error: `Unknown fault: ${body.fault}` });
+        } else {
+          return sendJson(res, 400, { error: "Missing fault or action" });
         }
         // Forward fault command over UDP :48002 to live QNX 8.0 QEMU target when in live_qemu mode
         if (udpSock && engine.mode === "live_qemu") {
@@ -183,8 +185,9 @@ export function createVernierServer({ port = 4800, udpPort = 48001, enableUdp = 
     }
 
     if (req.method === "GET" && url.pathname === "/api/trace/sample") {
-      const text = fs.readFileSync(SAMPLE_TRACE_PATH, "utf8");
+      const text = fs.readFileSync(DEFAULT_TRACE_PATH, "utf8");
       lastAudit = auditQnxTrace(text);
+      broadcast("audit", lastAudit);
       return sendJson(res, 200, lastAudit);
     }
 

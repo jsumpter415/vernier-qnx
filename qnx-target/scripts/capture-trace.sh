@@ -23,9 +23,18 @@ echo "[VERNIER] Pulling /tmp/vernier.kev -> ${KEV_LOCAL}..."
 scp -P "${QNX_PORT_SSH}" -o StrictHostKeyChecking=no \
   "${QNX_HOST_SSH}:/tmp/vernier.kev" "${KEV_LOCAL}"
 
+if [[ -d "$HOME/qnx/qnx800/host/linux/x86_64" ]]; then
+  QNX_SDP_DIR="${QNX_SDP_DIR:-$HOME/qnx/qnx800}"
+else
+  QNX_SDP_DIR="${QNX_SDP_DIR:-$HOME/qnx800}"
+fi
+
 echo "[VERNIER] Decoding .kev via QNX traceprinter..."
 docker run --rm --platform linux/amd64 \
-  -v "${QNX_SDP_DIR:-$HOME/qnx800}:/root/qnx800:ro" \
+  --hostname vernier-qnx-host \
+  --mac-address 02:42:ac:11:00:80 \
+  -v "$HOME/.qnx:/root/.qnx" \
+  -v "${QNX_SDP_DIR}:/root/qnx800:ro" \
   -v "${OUT_DIR}:/captures" \
   vernier-qnx-sdp8 \
   bash -lc "source /root/qnx800/qnxsdp-env.sh && traceprinter -f /captures/vernier-${STAMP}.kev > /captures/vernier-${STAMP}.trace.txt"
