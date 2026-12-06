@@ -256,19 +256,31 @@ export class ScopeCanvas {
     if (this.compareLinux) {
       let linuxPeak = 0;
       let linuxBreaches = 0;
+      let linuxSamples = 0;
       ctx.save();
       ctx.lineWidth = 1.75;
       ctx.setLineDash([6, 4]);
       ctx.strokeStyle = "#D8E2DC";
       ctx.beginPath();
+      let started = false;
       for (let i = 0; i < count; i++) {
-        const lUs = Number(this.frames[i].linuxRttUs ?? 0);
+        const raw = this.frames[i].linuxRttUs;
+        if (raw === null || raw === undefined) {
+          started = false;
+          continue;
+        }
+        const lUs = Number(raw);
+        linuxSamples++;
         if (lUs > linuxPeak) linuxPeak = lUs;
         if (lUs > 250) linuxBreaches++;
         const x = xAt(i);
         const y = usToY(lUs);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       }
       ctx.stroke();
 
@@ -279,7 +291,12 @@ export class ScopeCanvas {
         ctx.beginPath();
         let inSeg = false;
         for (let i = 0; i < count; i++) {
-          const lUs = Number(this.frames[i].linuxRttUs ?? 0);
+          const raw = this.frames[i].linuxRttUs;
+          if (raw === null || raw === undefined) {
+            inSeg = false;
+            continue;
+          }
+          const lUs = Number(raw);
           const x = xAt(i);
           const y = usToY(lUs);
           if (lUs > 250) {
@@ -299,8 +316,8 @@ export class ScopeCanvas {
         ctx.setLineDash([]);
         ctx.fillStyle = "#FF9F1C";
         for (let i = 0; i < count; i += 2) {
-          const lUs = Number(this.frames[i].linuxRttUs ?? 0);
-          if (lUs > maxScaleUs) {
+          const raw = this.frames[i].linuxRttUs;
+          if (raw !== null && raw !== undefined && Number(raw) > maxScaleUs) {
             const x = xAt(i);
             ctx.fillRect(x - 1, latTop - 2, 2, 5);
           }
@@ -311,7 +328,9 @@ export class ScopeCanvas {
       ctx.setLineDash([]);
       ctx.font = '600 11px "JetBrains Mono", monospace';
       const badge =
-        linuxPeak > 250
+        linuxSamples === 0
+          ? "CH4 LINUX CFS · OFFLINE"
+          : linuxPeak > 250
           ? `CH4 LINUX CFS PEAK ${linuxPeak.toFixed(0)}µs (${(linuxPeak / 250).toFixed(1)}× SLA BREACH)`
           : `CH4 LINUX CFS PEAK ${linuxPeak.toFixed(1)}µs`;
       const tw = ctx.measureText(badge).width;

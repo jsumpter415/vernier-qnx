@@ -138,10 +138,13 @@ export class VernierEngine {
       return null;
     }
 
-    const seq = Number(packet.seq ?? ++this.seq);
+    const rawSeq = Number(packet.seq);
+    const seq = Number.isFinite(rawSeq) ? rawSeq : ++this.seq;
     this.seq = Math.max(this.seq, seq);
-    const rttUs = Number(packet.rtt_us ?? 24);
-    const drift = Number(packet.drift ?? 0);
+    const rawRtt = Number(packet.rtt_us);
+    const rttUs = Number.isFinite(rawRtt) && rawRtt >= 0 ? rawRtt : 24;
+    const rawDrift = Number(packet.drift);
+    const drift = Number.isFinite(rawDrift) ? rawDrift : 0;
     const verdict = packet.verdict || "NOMINAL";
 
     if (typeof packet.recovery_us === "number" && packet.recovery_us > 0) {
@@ -329,7 +332,7 @@ export class VernierEngine {
     }
     const backupStatus = this.latched ? "AUTHORITY" : "ARMED";
     const auditorStatus =
-      data.backupRttUs > SLA_DEADLINE_US || data.drift > DRIFT_LIMIT || this.faults.kill
+      data.verdict !== "NOMINAL" || data.backupRttUs > SLA_DEADLINE_US || data.drift > DRIFT_LIMIT || this.faults.kill
         ? "VERIFIED_CATCH"
         : "PASS";
 

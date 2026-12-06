@@ -1,0 +1,27 @@
+name: VERNIER QNX 8.0 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run VERNIER Unit & Integration Tests
+        run: npm test
+
+      - name: Audit Real QNX 8.0 Kernel Trace & Generate SHA-256 Proof
+        run: npm run audit -- --proof-out /tmp/vernier-ci-proof.md && head -n 25 /tmp/vernier-ci-proof.md
+
+      - name: Compile Linux CFS Baseline (0 warnings)
+        run: make -C linux-baseline

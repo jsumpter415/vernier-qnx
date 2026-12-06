@@ -46,6 +46,7 @@ const els = {
   btnCompareLinux: document.getElementById("btn-compare-linux"),
   btnFreeze: document.getElementById("btn-freeze"),
   btnAuditSample: document.getElementById("btn-audit-sample"),
+  btnCaptureLive: document.getElementById("btn-capture-live"),
   keyCell1: document.getElementById("key-cell-1"),
   keyCell2: document.getElementById("key-cell-2"),
   keyCell3: document.getElementById("key-cell-3"),
@@ -95,9 +96,14 @@ function updateScopeReadouts(sample, isPinned) {
   }
 
   if (state.compareLinux) {
-    const linuxUs = Number(sample.linuxRttUs ?? 0);
-    els.valLinux.textContent = `${linuxUs.toFixed(1)} µs`;
-    els.valLinux.classList.toggle("readout-val--amber", linuxUs > sample.slaLimitUs);
+    if (sample.linuxRttUs === null || sample.linuxRttUs === undefined) {
+      els.valLinux.textContent = "OFFLINE";
+      els.valLinux.classList.remove("readout-val--amber");
+    } else {
+      const linuxUs = Number(sample.linuxRttUs);
+      els.valLinux.textContent = `${linuxUs.toFixed(1)} µs`;
+      els.valLinux.classList.toggle("readout-val--amber", linuxUs > sample.slaLimitUs);
+    }
   }
 
   els.cursorHint.textContent = isPinned
@@ -499,6 +505,34 @@ els.btnAuditSample.addEventListener("click", async () => {
   selectFolio("log");
   markLabStepById("step-baseline");
 });
+
+if (els.btnCaptureLive) {
+  els.btnCaptureLive.addEventListener("click", async () => {
+    const prev = els.btnCaptureLive.textContent;
+    els.btnCaptureLive.textContent = "Capturing…";
+    els.btnCaptureLive.disabled = true;
+    try {
+      const res = await fetch("/api/trace/capture", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Capture failed");
+      if (data.audit) {
+        renderAudit(data.audit);
+        selectViewMode("swimlane");
+        selectFolio("log");
+        markLabStepById("step-swimlane");
+      }
+    } catch (err) {
+      selectFolio("log");
+      if (els.dropwellStatus) {
+        els.traceDropwell.dataset.state = "error";
+        els.dropwellStatus.textContent = err?.message || "QNX SSH capture unavailable";
+      }
+    } finally {
+      els.btnCaptureLive.textContent = prev;
+      els.btnCaptureLive.disabled = false;
+    }
+  });
+}
 
 // Notched Folio Tabs
 function selectFolio(which) {

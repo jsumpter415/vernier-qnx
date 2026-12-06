@@ -31,6 +31,10 @@
 #include <sys/iofunc.h>
 #include <sys/neutrino.h>
 #include <sys/procmgr.h>
+#if defined(__has_include) && __has_include(<sys/sched_aps.h>)
+#include <sys/sched_aps.h>
+#define VERNIER_HAS_APS 1
+#endif
 #include <sys/syspage.h>
 #include <sys/trace.h>
 #endif
@@ -41,6 +45,10 @@ static atomic_uint g_fault_mask  = FAULT_NONE;
 static atomic_uint g_seq         = 0;
 static atomic_uint g_reset_epoch = 0;
 static atomic_int  g_running     = 1;
+static atomic_int  g_aps_active  = 0;
+#ifdef VERNIER_HAS_APS
+static int         g_aps_hog_id  = -1;
+#endif
 
 static uint64_t    g_cycles_per_sec = 1000000000ULL;
 static int         g_udp_sock       = -1;
@@ -71,6 +79,46 @@ static void notify_fault_transition(void) {
         iofunc_notify_trigger(g_notify, 1, IOFUNC_NOTIFY_OBAND);
     }
     pthread_mutex_unlock(&g_notify_lock);
+#endif
+}
+
+/* Optional QNX Adaptive Partitioning Scheduler (APS) budget isolation:
+ * Guarantees 70% CPU budget for critical /dev/sentinel and caps untrusted
+ * CPU-starvation threads at 20% when the APS scheduler module is present in IFS. */
+static void init_aps_partitions(void) {
+#ifdef VERNIER_HAS_APS
+    sched_aps_info aps_info;
+    APS_INIT_DATA(&aps_info);
+    if (SchedCtl(SCHED_APS_QUERY_PARMS, &aps_info, sizeof(aps_info)) != EOK) {
+        printf("[VERNIER] QNX APS module not loaded in IFS — using SCHED_FIFO priority isolation.\n");
+        return;
+    }
+
+    sched_aps_create_parms crit;
+    APS_INIT_DATA(&crit);
+    crit.name = "vernier_crit";
+    crit.budget_percent = 70;
+    crit.critical_budget_ms = 5;
+    if (SchedCtl(SCHED_APS_CREATE_PARTITION, &crit, sizeof(crit)) == EOK) {
+        sched_aps_join_parms join;
+        APS_INIT_DATA(&join);
+        join.id = crit.id;
+        join.pid = 0;
+        join.tid = 0;
+        SchedCtl(SCHED_APS_JOIN_PARTITION, &join, sizeof(join));
+    }
+
+    sched_aps_create_parms hog;
+    APS_INIT_DATA(&hog);
+    hog.name = "vernier_hog";
+    hog.budget_percent = 20;
+    hog.critical_budget_ms = 0;
+    if (SchedCtl(SCHED_APS_CREATE_PARTITION, &hog, sizeof(hog)) == EOK) {
+        g_aps_hog_id = hog.id;
+    }
+
+    atomic_store(&g_aps_active, 1);
+    printf("[VERNIER] QNX Adaptive Partitioning active (vernier_crit=70%%, vernier_hog=20%%)\n");
 #endif
 }
 
@@ -159,6 +207,16 @@ static void *cpu_starvation_worker(void *arg) {
 #ifdef __QNX__
     struct sched_param sp = { .sched_priority = 22 };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+#ifdef VERNIER_HAS_APS
+    if (g_aps_hog_id >= 0) {
+        sched_aps_join_parms join;
+        APS_INIT_DATA(&join);
+        join.id = g_aps_hog_id;
+        join.pid = 0;
+        join.tid = 0;
+        SchedCtl(SCHED_APS_JOIN_PARTITION, &join, sizeof(join));
+    }
+#endif
 #endif
     while (atomic_load(&g_running)) {
         if (atomic_load(&g_fault_mask) & FAULT_CPU_STARVATION) {
@@ -273,9 +331,9 @@ static int io_read_handler(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *
     char out[320];
     int total = snprintf(out, sizeof(out),
                          "{\"device\":\"%s\",\"seq\":%u,\"handler_us\":%.2f,\"drift\":%.5f,"
-                         "\"priority\":%u,\"fault_mask\":%u,\"reset_epoch\":%u}\n",
+                         "\"priority\":%u,\"fault_mask\":%u,\"reset_epoch\":%u,\"aps_active\":%d}\n",
                          VERNIER_DEVICE_PATH, seq, handler_us, drift,
-                         prio, fault_mask, reset_epoch);
+                         prio, fault_mask, reset_epoch, atomic_load(&g_aps_active));
     if (total < 0) {
         return EIO;
     }
@@ -618,8 +676,10 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    /* Create lock-free SPSC shared memory ring BEFORE procmgr_ability() locks pathspace */
+    /* Create lock-free SPSC shared memory ring and optional QNX APS partitions
+     * BEFORE procmgr_ability() locks pathspace. */
     init_shm_ring();
+    init_aps_partitions();
 
     /* Least-privilege QNX 8.0 sandboxing: lock out further pathspace mutations
      * after /dev/sentinel attach while retaining priority & trace abilities. */

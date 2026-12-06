@@ -253,6 +253,52 @@ export function createVernierServer({
       }
     }
 
+    if (req.method === "POST" && url.pathname === "/api/trace/capture") {
+      try {
+        const capDir = path.resolve(__dirname, "../captures");
+        fs.mkdirSync(capDir, { recursive: true });
+        const kevPath = path.join(capDir, "vernier_live.kev");
+        const sshHost = process.env.QNX_HOST_SSH || "root@127.0.0.1";
+        const sshPort = process.env.QNX_PORT_SSH || "2222";
+
+        await new Promise((resolve, reject) => {
+          execFile(
+            "ssh",
+            [
+              "-p", sshPort,
+              "-o", "StrictHostKeyChecking=no",
+              "-o", "ConnectTimeout=3",
+              "-o", "BatchMode=yes",
+              sshHost,
+              "tracelogger -w -s 1 -f /tmp/vernier_live.kev",
+            ],
+            { timeout: 15000 },
+            (err) => (err ? reject(new Error("QNX SSH unreachable (start QEMU target or upload .kev manually)")) : resolve())
+          );
+        });
+
+        await new Promise((resolve, reject) => {
+          execFile(
+            "scp",
+            ["-P", sshPort, "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes", `${sshHost}:/tmp/vernier_live.kev`, kevPath],
+            { timeout: 15000 },
+            (err) => (err ? reject(new Error("Failed to copy /tmp/vernier_live.kev from QNX target")) : resolve())
+          );
+        });
+
+        const qnxSdpDir = findQnxSdpDir();
+        if (!qnxSdpDir) {
+          return sendJson(res, 200, { saved: kevPath, decoded: false, error: "QNX SDP not found for traceprinter decode" });
+        }
+        const traceText = await decodeKevWithDocker(capDir, qnxSdpDir);
+        lastAudit = auditQnxTrace(traceText);
+        broadcast("audit", lastAudit);
+        return sendJson(res, 200, { saved: kevPath, decoded: true, audit: lastAudit });
+      } catch (err) {
+        return sendJson(res, 502, { error: err?.message || "Live QNX .kev capture failed" });
+      }
+    }
+
     if (req.method === "POST" && url.pathname === "/api/trace/kev") {
       try {
         const raw = await readRawBody(req);
