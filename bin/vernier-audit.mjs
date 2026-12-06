@@ -46,9 +46,9 @@ function parseArgs(argv) {
 }
 
 function renderHistogram(events, audit, slaUs) {
-  const b1 = Math.max(10, Math.round(slaUs * 0.2));
-  const b2 = Math.max(b1 + 10, Math.round(slaUs * 0.6));
-  const b3 = Math.round(slaUs);
+  const b3 = Math.max(3, Math.round(slaUs));
+  const b1 = Math.max(1, Math.min(b3 - 2, Math.floor(b3 * 0.2)));
+  const b2 = Math.max(b1 + 1, Math.min(b3 - 1, Math.floor(b3 * 0.6)));
   const buckets = [
     { label: `0–${b1} µs`.padStart(10), min: 0, max: b1, count: 0 },
     { label: `${b1}–${b2} µs`.padStart(10), min: b1, max: b2, count: 0 },

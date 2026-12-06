@@ -431,3 +431,44 @@ test("VernierEngine ignores non-finite UDP numeric fields without producing NaN"
   assert.ok(Number.isFinite(frame.drift));
   assert.equal(frame.integrity.auditor, "PASS");
 });
+
+test("POST /api/trace/ingest rejects unparseable text with 400 without clobbering lastAudit", async () => {
+  const srv = createVernierServer({ port: 0, enableUdp: false });
+  const port = await srv.listen();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const beforeRes = await fetch(`${base}/api/proof/export?format=json`);
+    const beforeProof = await beforeRes.json();
+    assert.ok(beforeProof.ipcStats.samples > 0);
+
+    const badRes = await fetch(`${base}/api/trace/ingest`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: "not a qnx traceprinter file at all\njust random prose\n",
+    });
+    assert.equal(badRes.status, 400);
+
+    const afterRes = await fetch(`${base}/api/proof/export?format=json`);
+    const afterProof = await afterRes.json();
+    assert.equal(afterProof.ipcStats.samples, beforeProof.ipcStats.samples);
+    assert.equal(afterProof.verdict, beforeProof.verdict);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("ingestLinuxUdpPacket rejects negative rtt_us and vernier-audit handles small --sla monotonically", async () => {
+  const engine = new VernierEngine();
+  assert.equal(engine.ingestLinuxUdpPacket({ layer: "linux_baseline", seq: 1, rtt_us: -12.5 }), null);
+  assert.equal(engine.lastLinuxPacketAt, 0);
+
+  const { spawnSync } = await import("node:child_process");
+  const cli = path.resolve(__dirname, "../bin/vernier-audit.mjs");
+  const sample = path.resolve(__dirname, "../server/fixtures/sample_qnx8_trace.txt");
+  const res = spawnSync(process.execPath, [cli, sample, "--sla", "10"], { encoding: "utf8" });
+  assert.match(res.stdout, /0–2 µs/);
+  assert.match(res.stdout, /2–6 µs/);
+  assert.match(res.stdout, /6–10 µs/);
+  assert.match(res.stdout, />10 µs/);
+});

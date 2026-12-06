@@ -303,7 +303,15 @@ export function createVernierServer({
           return sendJson(res, 200, { saved: kevPath, decoded: false, error: "QNX SDP not found for traceprinter decode" });
         }
         const traceText = await decodeKevWithDocker(capDir, qnxSdpDir);
-        lastAudit = auditQnxTrace(traceText);
+        const parsed = auditQnxTrace(traceText);
+        if (parsed.eventCount === 0) {
+          return sendJson(res, 200, {
+            saved: kevPath,
+            decoded: false,
+            error: "No parseable QNX traceprinter events found in decoded .kev",
+          });
+        }
+        lastAudit = parsed;
         broadcast("audit", lastAudit);
         return sendJson(res, 200, { saved: kevPath, decoded: true, audit: lastAudit });
       } catch (err) {
@@ -314,6 +322,10 @@ export function createVernierServer({
     }
 
     if (req.method === "POST" && url.pathname === "/api/trace/kev") {
+      if (captureInFlight) {
+        return sendJson(res, 409, { error: "A live QNX .kev capture or decode is already in progress" });
+      }
+      captureInFlight = true;
       try {
         const raw = await readRawBody(req);
         if (!raw.length) {
@@ -328,7 +340,16 @@ export function createVernierServer({
         if (qnxSdpDir) {
           try {
             const traceText = await decodeKevWithDocker(capDir, qnxSdpDir);
-            lastAudit = auditQnxTrace(traceText);
+            const parsed = auditQnxTrace(traceText);
+            if (parsed.eventCount === 0) {
+              return sendJson(res, 200, {
+                saved: outPath,
+                bytes: raw.length,
+                decoded: false,
+                error: "No parseable QNX traceprinter events found in decoded .kev",
+              });
+            }
+            lastAudit = parsed;
             broadcast("audit", lastAudit);
             return sendJson(res, 200, {
               saved: outPath,
@@ -350,6 +371,8 @@ export function createVernierServer({
         return sendJson(res, 200, { saved: outPath, bytes: raw.length, decoded: false });
       } catch (err) {
         return sendJson(res, err?.statusCode || 500, { error: err?.message || "Upload failed" });
+      } finally {
+        captureInFlight = false;
       }
     }
 
@@ -359,7 +382,11 @@ export function createVernierServer({
         if (!traceText.trim()) {
           return sendJson(res, 400, { error: "Empty trace payload" });
         }
-        lastAudit = auditQnxTrace(traceText);
+        const parsed = auditQnxTrace(traceText);
+        if (parsed.eventCount === 0) {
+          return sendJson(res, 400, { error: "No parseable QNX traceprinter events found" });
+        }
+        lastAudit = parsed;
         broadcast("audit", lastAudit);
         return sendJson(res, 200, lastAudit);
       } catch (err) {

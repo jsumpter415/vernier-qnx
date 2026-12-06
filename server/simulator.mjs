@@ -84,7 +84,7 @@ export class VernierEngine {
 
   ingestLinuxUdpPacket(packet) {
     if (!packet || packet.layer !== "linux_baseline") return null;
-    if (typeof packet.rtt_us === "number" && Number.isFinite(packet.rtt_us)) {
+    if (typeof packet.rtt_us === "number" && Number.isFinite(packet.rtt_us) && packet.rtt_us >= 0) {
       this.lastLinuxRttUs = Number(packet.rtt_us.toFixed(2));
       this.lastLinuxPacketAt = Date.now();
       return this.lastLinuxRttUs;

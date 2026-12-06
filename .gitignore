@@ -4,3 +4,5 @@ captures/*.trace.txt
 node_modules/
 .DS_Store
 *.log
+*.mp4
+*.webm
