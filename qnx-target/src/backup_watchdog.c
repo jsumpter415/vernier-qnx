@@ -187,16 +187,23 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (shm_ring != NULL) {
+        static uint32_t local_gen = 0;
+        if (!ipc_ok) {
+            last_shm_rtt_us = 0.0;
+        } else if (shm_ring != NULL) {
+            uint32_t gen  = atomic_load_explicit(&shm_ring->generation, memory_order_acquire);
             uint32_t head = atomic_load_explicit(&shm_ring->head, memory_order_acquire);
             uint32_t tail = atomic_load_explicit(&shm_ring->tail, memory_order_relaxed);
-            if ((uint32_t)(head - tail) > VERNIER_RING_SLOTS) {
-                tail = head - VERNIER_RING_SLOTS;
+            if (gen != local_gen || (uint32_t)(head - tail) > VERNIER_RING_SLOTS) {
+                /* Discard stale pre-crash slots across Phoenix respawn */
+                local_gen = gen;
+                tail = head;
+                last_shm_rtt_us = 0.0;
             }
             uint64_t drain_cyc = now_cycles();
             while (tail != head) {
                 const vernier_ring_slot_t *slot = &shm_ring->slots[tail % VERNIER_RING_SLOTS];
-                if (drain_cyc >= slot->tx_cycles) {
+                if (slot->tx_cycles > 0 && drain_cyc >= slot->tx_cycles) {
                     last_shm_rtt_us = cycles_to_us(drain_cyc - slot->tx_cycles);
                 } else {
                     last_shm_rtt_us = 0.0;

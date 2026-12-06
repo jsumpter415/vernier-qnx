@@ -113,6 +113,7 @@ typedef struct {
 
 typedef struct {
     _Alignas(64) _Atomic uint32_t head;
+    _Atomic uint32_t generation; /* Incremented on primary respawn so consumer discards stale slots */
     _Alignas(64) _Atomic uint32_t tail;
     _Alignas(64) vernier_ring_slot_t slots[VERNIER_RING_SLOTS];
 } vernier_shm_ring_t;

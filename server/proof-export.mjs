@@ -56,15 +56,34 @@ export function buildVerificationProof(snapshot = {}, audit = null) {
         samples: histRtts.length,
       };
 
-  const shmLatestUs = Number((latest.shmRttUs ?? 2.4).toFixed(2));
-  const backupLatestUs = Number((latest.backupRttUs ?? 24.0).toFixed(2));
-  const speedupRatio =
-    typeof latest.shmSpeedupRatio === "number"
-      ? Number(latest.shmSpeedupRatio.toFixed(1))
-      : Number((backupLatestUs / Math.max(0.5, shmLatestUs)).toFixed(1));
+  const isLive = snapshot?.mode === "live_qemu";
+  const hasNum = (v) => typeof v === "number" && Number.isFinite(v);
 
-  const linuxLatestUs = Number((latest.linuxRttUs ?? 35.0).toFixed(2));
-  const jitterRatio = Number((linuxLatestUs / Math.max(0.5, backupLatestUs)).toFixed(2));
+  const shmLatestUs = hasNum(latest.shmRttUs)
+    ? Number(latest.shmRttUs.toFixed(2))
+    : isLive
+    ? null
+    : 2.4;
+  const backupLatestUs = hasNum(latest.backupRttUs)
+    ? Number(latest.backupRttUs.toFixed(2))
+    : isLive
+    ? null
+    : 24.0;
+  const speedupRatio = hasNum(latest.shmSpeedupRatio)
+    ? Number(latest.shmSpeedupRatio.toFixed(1))
+    : shmLatestUs !== null && backupLatestUs !== null
+    ? Number((backupLatestUs / Math.max(0.5, shmLatestUs)).toFixed(1))
+    : null;
+
+  const linuxLatestUs = hasNum(latest.linuxRttUs)
+    ? Number(latest.linuxRttUs.toFixed(2))
+    : isLive
+    ? null
+    : 35.0;
+  const jitterRatio =
+    linuxLatestUs !== null && backupLatestUs !== null
+      ? Number((linuxLatestUs / Math.max(0.5, backupLatestUs)).toFixed(2))
+      : null;
 
   const phoenixRecoveryUs =
     typeof snapshot?.lastRecoveryUs === "number"
@@ -154,15 +173,15 @@ export function formatProofMarkdown(proof) {
     "",
     "| Metric | Value |",
     "| --- | --- |",
-    `| Latest SHM Ring Latency | ${proof.shmStats.latestUs} µs |`,
-    `| IPC / SHM Speedup Ratio | ${proof.shmStats.speedupRatio}× |`,
+    `| Latest SHM Ring Latency | ${proof.shmStats.latestUs !== null ? `${proof.shmStats.latestUs} µs` : "N/A"} |`,
+    `| IPC / SHM Speedup Ratio | ${proof.shmStats.speedupRatio !== null ? `${proof.shmStats.speedupRatio}×` : "N/A"} |`,
     "",
     "## 3. QNX `SCHED_FIFO` vs Linux CFS/EEVDF Baseline",
     "",
     "| Metric | Value |",
     "| --- | --- |",
-    `| Latest Linux CFS RTT | ${proof.linuxComparison.latestUs} µs |`,
-    `| Linux / QNX Jitter Ratio | ${proof.linuxComparison.jitterRatio}× |`,
+    `| Latest Linux CFS RTT | ${proof.linuxComparison.latestUs !== null ? `${proof.linuxComparison.latestUs} µs` : "N/A"} |`,
+    `| Linux / QNX Jitter Ratio | ${proof.linuxComparison.jitterRatio !== null ? `${proof.linuxComparison.jitterRatio}×` : "N/A"} |`,
     "",
     "## 4. Phoenix Self-Healing Supervisor",
     "",

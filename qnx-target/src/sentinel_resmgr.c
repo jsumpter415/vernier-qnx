@@ -57,17 +57,20 @@ static vernier_shm_ring_t *g_shm_ring = NULL;
 static int                 g_shm_fd   = -1;
 
 #ifdef __QNX__
-static iofunc_notify_t g_notify[3];
+static iofunc_notify_t  g_notify[3];
+static pthread_mutex_t  g_notify_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 static void notify_fault_transition(void) {
 #ifdef __QNX__
+    pthread_mutex_lock(&g_notify_lock);
     if (IOFUNC_NOTIFY_INPUT_CHECK(g_notify, 1, 0)) {
         iofunc_notify_trigger(g_notify, 1, IOFUNC_NOTIFY_INPUT);
     }
     if (IOFUNC_NOTIFY_OBAND_CHECK(g_notify, 1, 0)) {
         iofunc_notify_trigger(g_notify, 1, IOFUNC_NOTIFY_OBAND);
     }
+    pthread_mutex_unlock(&g_notify_lock);
 #endif
 }
 
@@ -92,8 +95,10 @@ static void init_shm_ring(void) {
         return;
     }
     g_shm_ring = (vernier_shm_ring_t *)ptr;
-    atomic_store_explicit(&g_shm_ring->head, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_shm_ring->tail, 0u, memory_order_relaxed);
+    /* Producer owns head + generation; never clobber consumer-owned tail on respawn. */
+    memset(g_shm_ring->slots, 0, sizeof(g_shm_ring->slots));
+    atomic_store_explicit(&g_shm_ring->head, 0u, memory_order_release);
+    atomic_fetch_add_explicit(&g_shm_ring->generation, 1u, memory_order_acq_rel);
 }
 
 static inline uint64_t now_cycles(void) {
@@ -339,11 +344,16 @@ static int io_notify_handler(resmgr_context_t *ctp, io_notify_t *msg, RESMGR_OCB
     if (atomic_load(&g_fault_mask) != FAULT_NONE) {
         trig |= _NOTIFY_COND_INPUT | _NOTIFY_COND_OBAND;
     }
-    return iofunc_notify(ctp, msg, g_notify, trig, NULL, NULL);
+    pthread_mutex_lock(&g_notify_lock);
+    int rc = iofunc_notify(ctp, msg, g_notify, trig, NULL, NULL);
+    pthread_mutex_unlock(&g_notify_lock);
+    return rc;
 }
 
 static int io_close_ocb_handler(resmgr_context_t *ctp, void *reserved, RESMGR_OCB_T *ocb) {
+    pthread_mutex_lock(&g_notify_lock);
     iofunc_notify_remove(ctp, g_notify);
+    pthread_mutex_unlock(&g_notify_lock);
     return iofunc_close_ocb_default(ctp, reserved, ocb);
 }
 
@@ -378,6 +388,13 @@ static int io_devctl_handler(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB
         break;
     }
     case DCMD_VERNIER_SET_FAULT: {
+        if ((((iofunc_ocb_t *)ocb)->ioflag & _IO_FLAG_WR) == 0) {
+            return EACCES;
+        }
+        if (msg->i.nbytes < sizeof(vernier_fault_msg_t) ||
+            ctp->size < (int)(sizeof(msg->i) + sizeof(vernier_fault_msg_t))) {
+            return EINVAL;
+        }
         const vernier_fault_msg_t *fmsg = (const vernier_fault_msg_t *)data;
         if (fmsg->action == 2u) {
             atomic_store(&g_fault_mask, FAULT_NONE);
@@ -400,6 +417,9 @@ static int io_devctl_handler(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB
         break;
     }
     case DCMD_VERNIER_RESET:
+        if ((((iofunc_ocb_t *)ocb)->ioflag & _IO_FLAG_WR) == 0) {
+            return EACCES;
+        }
         atomic_store(&g_fault_mask, FAULT_NONE);
         atomic_fetch_add(&g_reset_epoch, 1);
         emit_trace_marker("RESET_LATCH", atomic_load(&g_seq), 0.0);
@@ -496,9 +516,8 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
         g_last_handler_us = handler_us;
         g_last_drift      = drift;
         g_active_priority = rep.active_priority;
-        pthread_mutex_unlock(&g_telemetry_lock);
 
-        /* Publish zero-copy telemetry slot to lock-free SPSC /vernier_ring */
+        /* Publish zero-copy telemetry slot to /vernier_ring (serialized across thread_pool workers) */
         if (g_shm_ring != NULL) {
             uint32_t head = atomic_load_explicit(&g_shm_ring->head, memory_order_relaxed);
             vernier_ring_slot_t *slot = &g_shm_ring->slots[head % VERNIER_RING_SLOTS];
@@ -510,6 +529,7 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
             slot->reset_epoch = rep.reset_epoch;
             atomic_store_explicit(&g_shm_ring->head, head + 1u, memory_order_release);
         }
+        pthread_mutex_unlock(&g_telemetry_lock);
 
         emit_trace_marker(rep.status == 0 ? "COURSE_OK" : "COURSE_DRIFT", req.seq, handler_us);
 
