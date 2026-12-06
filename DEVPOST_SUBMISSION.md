@@ -25,7 +25,8 @@ QNX Neutrino 8.0 powers systems where a missed microsecond deadline is a physica
 ## How We Built It & Evidence of QNX 8.0 Use
 - **Cross-compiled on macOS for QNX 8.0 (`x86_64` & `aarch64le`)** using QNX SDP 8.0 Linux Host Tools (`qcc -Vgcc_ntox86_64` / `-Vgcc_ntoaarch64le`) inside a repeatable `linux/amd64` Docker container (`qnx-target/scripts/build-qnx.sh`).
 - **Built & booted a live 582 MB QNX 8.0.0 QEMU image** (`mkqnximage`) running `procnto-smp-instr`, with `/dev/sentinel` (`sentinel_resmgr`), `backup_watchdog`, and `vernier-fault` baked in.
-- **Verified with a real QNX 8.0 `tracelogger -w` capture:** Recorded a 1.9 MB live `.kev` trace (110,011 `traceprinter` lines, 53,375 parsed kernel events, 1,344 `MsgSend → MsgReply` IPC round-trips, **7–13µs** `/dev/sentinel` handler time, 542 native `MsgSendPulse` failovers). A 20 KB authentic slice is included in `server/fixtures/real_qnx8_trace.txt`.
+- **Verified with a real QNX 8.0 `tracelogger -w` capture:** Recorded a 3.8 MB live `.kev` trace from QNX 8.0.0 (`procnto-smp-instr`), decoded with QNX `traceprinter`, and verified nominal `VERNIER:COURSE_OK` (`7–10µs` `/dev/sentinel` handler time), `VERNIER:FAULT_ARMED`, and rising-edge `VERNIER:FAILOVER_COURSE_DRIFT` caught on the exact injected sequence (`seq=385`). An authentic slice is committed in `server/fixtures/real_qnx8_trace.txt` (audited at `FAULT_CAUGHT_WITHIN_BUDGET`, `208` kernel events, `p50 = 185.19µs`, `5` failover pulses) and powers the **Audit .kev Trace** button in the UI.
+- **Public Repository:** https://github.com/jsumpter415/vernier-qnx
 - **Zero-dependency Node.js + vanilla HTML/CSS/Canvas:** No framework bloat—runs immediately with `npm test && npm start`.
 
 ## Challenges We Ran Into
