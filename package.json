@@ -8,9 +8,9 @@
   },
   "scripts": {
     "start": "node server/server.mjs",
+    "soak": "node bin/soak.mjs",
     "test": "node --test tests/verifier.test.mjs",
-    "audit": "node bin/vernier-audit.mjs server/fixtures/real_qnx8_trace.txt --sla 250",
-    "qnx:install": "bash qnx-target/scripts/install-qnx-sdp.sh",
+    "audit": "node bin/vernier-audit.mjs server/fixtures/sample_qnx8_trace.txt --sla 250",
     "qnx:build": "bash qnx-target/scripts/build-qnx.sh",
     "qnx:qemu": "bash qnx-target/scripts/run-qemu.sh",
     "qnx:trace": "bash qnx-target/scripts/capture-trace.sh"

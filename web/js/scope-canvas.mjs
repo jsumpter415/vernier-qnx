@@ -213,8 +213,9 @@ export class ScopeCanvas {
     ctx.beginPath();
     for (let i = 0; i < count; i++) {
       const x = xAt(i);
+      if (this.frames[i].primaryUs == null) continue;
       const y = usToY(this.frames[i].primaryUs);
-      if (i === 0) ctx.moveTo(x, y);
+      if (i === 0 || this.frames[i - 1].primaryUs == null) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
@@ -347,9 +348,10 @@ export class ScopeCanvas {
     let prevY = null;
     for (let i = 0; i < count; i++) {
       const x = xAt(i);
+      if (this.frames[i].activePriority == null) { prevY = null; continue; }
       const prioNorm = Math.max(0, Math.min(1, (this.frames[i].activePriority - 10) / 30));
       const y = prioBottom - prioNorm * (prioBottom - prioTop - 16);
-      if (i === 0) {
+      if (prevY === null) {
         ctx.moveTo(x, y);
       } else {
         ctx.lineTo(x, prevY);

@@ -16,11 +16,11 @@ KEV_LOCAL="${OUT_DIR}/vernier-${STAMP}.kev"
 TXT_LOCAL="${OUT_DIR}/vernier-${STAMP}.trace.txt"
 
 echo "[VERNIER] Recording 2-second wide-mode kernel trace on QNX 8.0 target..."
-ssh -p "${QNX_PORT_SSH}" -o StrictHostKeyChecking=no "${QNX_HOST_SSH}" \
+ssh -p "${QNX_PORT_SSH}" -o StrictHostKeyChecking=yes "${QNX_HOST_SSH}" \
   "tracelogger -w -s 2 -f /tmp/vernier.kev"
 
 echo "[VERNIER] Pulling /tmp/vernier.kev -> ${KEV_LOCAL}..."
-scp -P "${QNX_PORT_SSH}" -o StrictHostKeyChecking=no \
+scp -P "${QNX_PORT_SSH}" -o StrictHostKeyChecking=yes \
   "${QNX_HOST_SSH}:/tmp/vernier.kev" "${KEV_LOCAL}"
 
 if [[ -d "$HOME/qnx/qnx800/host/linux/x86_64" ]]; then
@@ -30,16 +30,15 @@ else
 fi
 
 echo "[VERNIER] Decoding .kev via QNX traceprinter..."
-docker run --rm --platform linux/amd64 \
+docker run --rm -i --platform linux/amd64 \
   --hostname vernier-qnx-host \
   --mac-address 02:42:ac:11:00:80 \
   -v "$HOME/.qnx:/root/.qnx" \
   -v "${QNX_SDP_DIR}:/root/qnx800:ro" \
-  -v "${OUT_DIR}:/captures" \
   vernier-qnx-sdp8 \
-  bash -lc "source /root/qnx800/qnxsdp-env.sh && traceprinter -f /captures/vernier-${STAMP}.kev > /captures/vernier-${STAMP}.trace.txt"
+  bash -lc 'cat >/tmp/input.kev && source /root/qnx800/qnxsdp-env.sh >&2 && traceprinter -f /tmp/input.kev' <"${KEV_LOCAL}" >"${TXT_LOCAL}"
 
 echo "[VERNIER] Uploading trace to VERNIER Flight Recorder (${VERNIER_URL}/api/trace/ingest)..."
-curl -sS -X POST "${VERNIER_URL}/api/trace/ingest" \
+curl -fsS -X POST "${VERNIER_URL}/api/trace/ingest" \
   -H "Content-Type: text/plain" \
   --data-binary "@${TXT_LOCAL}" | python3 -m json.tool

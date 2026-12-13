@@ -6,8 +6,8 @@
  *   vernier-audit <trace.txt> [--sla 250] [--proof-out vernier-proof.md]
  *
  * Exit codes:
- *   0 — NOMINAL_LOCK, FAILOVER_VERIFIED, or FAULT_CAUGHT_WITHIN_BUDGET
- *   1 — UNCAUGHT_SLA_BREACH or invalid input
+ *   0 — observed IPC samples stayed within the SLA
+ *   1 — IPC SLA breach, insufficient IPC evidence, or invalid input
  */
 
 import fs from "node:fs";
@@ -45,29 +45,20 @@ function parseArgs(argv) {
   return opts;
 }
 
-function renderHistogram(events, audit, slaUs) {
-  const b3 = Math.max(3, Math.round(slaUs));
-  const b1 = Math.max(1, Math.min(b3 - 2, Math.floor(b3 * 0.2)));
-  const b2 = Math.max(b1 + 1, Math.min(b3 - 1, Math.floor(b3 * 0.6)));
+function renderHistogram(values, slaUs) {
+  const b3 = slaUs;
+  const b1 = Number((b3 * 0.2).toPrecision(10));
+  const b2 = Number((b3 * 0.6).toPrecision(10));
   const buckets = [
-    { label: `0–${b1} µs`.padStart(10), min: 0, max: b1, count: 0 },
-    { label: `${b1}–${b2} µs`.padStart(10), min: b1, max: b2, count: 0 },
-    { label: `${b2}–${b3} µs`.padStart(10), min: b2, max: b3, count: 0 },
-    { label: `>${b3} µs`.padStart(10), min: b3, max: Infinity, count: 0 },
+    { label: `0–${b1} µs`.padStart(10), max: b1, count: 0 },
+    { label: `${b1}–${b2} µs`.padStart(10), max: b2, count: 0 },
+    { label: `${b2}–${b3} µs`.padStart(10), max: b3, count: 0 },
+    { label: `>${b3} µs`.padStart(10), max: Infinity, count: 0 },
   ];
 
-  // Collect measured latency markers from events
-  const vals = [];
-  for (const ev of events) {
-    if (typeof ev.measuredUs === "number" && Number.isFinite(ev.measuredUs) && ev.measuredUs >= 0 && ev.measuredUs < 5000) {
-      vals.push(ev.measuredUs);
-    }
-  }
-  if (!vals.length && audit.p50Us > 0) vals.push(audit.p50Us, audit.maxUs);
-
-  for (const v of vals) {
-    const b = buckets.find((x) => v >= x.min && v < x.max);
-    if (b) b.count++;
+  for (const value of values) {
+    const bucket = buckets.find((item) => value <= item.max);
+    bucket.count++;
   }
 
   const maxCount = Math.max(1, ...buckets.map((b) => b.count));
@@ -93,13 +84,13 @@ if (!fs.existsSync(fullPath)) {
 }
 
 const text = fs.readFileSync(fullPath, "utf8");
-const audit = auditQnxTrace(text, { slaUs: opts.sla });
+const audit = auditQnxTrace(text, { slaUs: opts.sla, includeIpcLatencies: !opts.json });
 if (audit.eventCount === 0) {
   console.error(`ERROR: No parseable QNX traceprinter events found in ${fullPath}`);
   process.exit(1);
 }
 const proof = buildVerificationProof(
-  { mode: "ci_audit", clockCyclesHz: 1000000000, latest: { backupRttUs: audit.p50Us } },
+  {},
   audit
 );
 
@@ -120,15 +111,24 @@ if (opts.json) {
   console.log(` Trace File : ${path.basename(fullPath)}`);
   console.log(` Verdict    : ${audit.verdict}`);
   console.log(` Events     : ${audit.eventCount} total | ${audit.ipcSamples} IPC | ${audit.handlerSamples} handler`);
-  console.log(` Latency    : p50=${audit.p50Us}µs | p95=${audit.p95Us}µs | p99=${audit.p99Us}µs | max=${audit.maxUs}µs (SLA=${opts.sla}µs)`);
-  console.log(` Failovers  : ${audit.failoverPulses} native MsgSendPulse | ${audit.priorityBoosts} priority boosts`);
+  const latency = audit.ipcSamples > 0
+    ? `p50=${audit.p50Us}µs | p95=${audit.p95Us}µs | p99=${audit.p99Us}µs | max=${audit.maxUs}µs`
+    : "No unambiguous IPC samples";
+  console.log(` Latency    : ${latency} (SLA=${opts.sla}µs)`);
+  console.log(` IPC SLA    : ${audit.ipcSla} (${audit.slaBreaches} matched trace breaches, ${audit.watchdogRttBreaches} watchdog RTT breach markers, ${audit.unmeasuredDeadlineMarkers} unmeasured deadline markers)`);
+  console.log(` Failover   : ${audit.failover} (${audit.failoverMarkers} watchdog markers, ${audit.failoverPulses ?? "unknown"} watchdog process pulse events)`);
+  const { completed, incomplete, maxSelectionUs } = audit.handoff;
+  console.log(` Software   : ${completed} complete selection cycles, ${incomplete} incomplete, detection to selection max ${maxSelectionUs ?? "N/A"} µs, ${audit.ipcTimeouts} IPC timeouts`);
+  const drift = audit.driftDetection;
+  console.log(` Drift      : ${drift.samples} injection-to-detection pairs, ${drift.unmatched} unmatched, max ${drift.maxUs ?? "N/A"} µs`);
+  console.log(` Priority   : ${audit.priorityBoosts} inheritance boosts`);
   console.log(` SHA-256    : ${proof.sha256}`);
   console.log("------------------------------------------------------------");
   console.log(" Microsecond Distribution:");
-  console.log(renderHistogram(audit.events, audit, opts.sla));
+  console.log(renderHistogram(audit.ipcLatenciesUs, opts.sla));
   console.log("============================================================");
 }
 
-if (audit.verdict === "UNCAUGHT_SLA_BREACH") {
+if (audit.ipcSla !== "PASS" || audit.handoff.incomplete || audit.driftDetection.unmatched) {
   process.exit(1);
 }

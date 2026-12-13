@@ -20,8 +20,12 @@ jobs:
       - name: Run VERNIER Unit & Integration Tests
         run: npm test
 
-      - name: Audit Real QNX 8.0 Kernel Trace & Generate SHA-256 Proof
-        run: npm run audit -- --proof-out /tmp/vernier-ci-proof.md && head -n 25 /tmp/vernier-ci-proof.md
+      - name: Check expected breach in training trace & Generate SHA-256 Proof
+        run: |
+          status=0
+          npm run audit -- --proof-out /tmp/vernier-ci-proof.json || status=$?
+          test "$status" -eq 1
+          node -e 'const a = require("/tmp/vernier-ci-proof.json").auditSummary; if (a.ipcSla !== "FAIL" || a.watchdogRttBreaches !== 1 || a.slaBreaches !== 1 || a.ipcSamples !== 4) process.exit(1)'
 
       - name: Compile Linux CFS Baseline (0 warnings)
-        run: make -C linux-baseline
+        run: make -B -C linux-baseline

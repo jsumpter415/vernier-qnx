@@ -25,7 +25,7 @@ export class VernierEngine {
     this.latchCatchUs = null;
     this.lastLivePacketAt = 0;
     this.lastLinuxPacketAt = 0;
-    this.lastPrimaryHandlerUs = 12.0;
+    this.primarySample = null;
     this.lastLinuxRttUs = 35.0;
     this.lastRecoveryUs = null;
 
@@ -39,8 +39,17 @@ export class VernierEngine {
   }
 
   setMode(nextMode) {
-    if (nextMode !== "replay" && nextMode !== "live_qemu") return;
+    if (nextMode === this.mode || (nextMode !== "replay" && nextMode !== "live_qemu")) return;
     this.mode = nextMode;
+    this.faults = { cpu: false, prio: false, drift: false, kill: false };
+    this.kernelLog = [];
+    this.history = [];
+    this.lastLivePacketAt = 0;
+    this.primarySample = null;
+    this.lastRecoveryUs = null;
+    this.latched = false;
+    this.latchReason = null;
+    this.latchCatchUs = null;
     this._pushLog(
       "LINK",
       nextMode === "live_qemu"
@@ -53,7 +62,7 @@ export class VernierEngine {
   }
 
   setFault(faultName, active) {
-    if (!(faultName in this.faults)) return false;
+    if (typeof faultName !== "string" || !Object.hasOwn(this.faults, faultName) || typeof active !== "boolean") return false;
     this.faults[faultName] = Boolean(active);
 
     const labels = {
@@ -100,8 +109,7 @@ export class VernierEngine {
       return null;
     }
 
-    this.lastLivePacketAt = Date.now();
-
+    if (this.mode !== "live_qemu") return null;
     if (packet.layer === "phoenix") {
       const recoveryUs =
         typeof packet.recovery_us === "number"
@@ -128,23 +136,26 @@ export class VernierEngine {
       return null;
     }
 
-    if (this.mode !== "live_qemu") return null;
 
     // Buffer primary handler timing; emit unified frame on backup peer reply to prevent CH2 sawtooth
     if (packet.layer === "primary") {
       if (typeof packet.handler_us === "number" && Number.isFinite(packet.handler_us) && packet.handler_us >= 0) {
-        this.lastPrimaryHandlerUs = Number(packet.handler_us.toFixed(2));
+        this.primarySample = { seq: packet.seq, us: Number(packet.handler_us.toFixed(2)) };
       }
       return null;
     }
 
+    const rttUs = packet.rtt_us;
+    if (packet.layer !== "backup" || !Number.isFinite(rttUs) || rttUs < 0) return null;
+    this.lastLivePacketAt = Date.now();
+
     const rawSeq = Number(packet.seq);
     const seq = Number.isFinite(rawSeq) ? rawSeq : ++this.seq;
     this.seq = Math.max(this.seq, seq);
-    const rawRtt = Number(packet.rtt_us);
-    const rttUs = Number.isFinite(rawRtt) && rawRtt >= 0 ? rawRtt : 24;
-    const rawDrift = Number(packet.drift);
-    const drift = Number.isFinite(rawDrift) ? rawDrift : 0;
+    const drift = Number.isFinite(packet.drift) ? Number(packet.drift.toFixed(5)) : null;
+    const handler = Number.isFinite(packet.handler_us) && packet.handler_us >= 0
+      ? packet.handler_us : this.primarySample?.seq === seq ? this.primarySample.us : null;
+    this.primarySample = null;
     const verdict = packet.verdict || "NOMINAL";
 
     if (typeof packet.recovery_us === "number" && Number.isFinite(packet.recovery_us) && packet.recovery_us > 0) {
@@ -165,7 +176,7 @@ export class VernierEngine {
     if (verdict !== "NOMINAL") {
       this.latched = true;
       this.latchReason = verdict;
-      this.latchCatchUs = Number(rttUs.toFixed(2));
+      this.latchCatchUs = null;
     } else if (packet.latched) {
       this.latched = true;
     } else {
@@ -176,33 +187,25 @@ export class VernierEngine {
 
     const hasExplicitShm =
       typeof packet.shm_rtt_us === "number" && Number.isFinite(packet.shm_rtt_us) && packet.shm_rtt_us >= 0;
-    const shmRttUs = hasExplicitShm
-      ? Number(packet.shm_rtt_us.toFixed(2))
-      : packet.shm_rtt_us === undefined
-      ? 2.4
-      : 0;
+    const shmRttUs = hasExplicitShm ? Number(packet.shm_rtt_us.toFixed(2)) : null;
     const backupRounded = Number(rttUs.toFixed(2));
-    const shmSpeedupRatio =
-      shmRttUs > 0 ? Number((backupRounded / Math.max(0.5, shmRttUs)).toFixed(1)) : 0;
+    const shmSpeedupRatio = shmRttUs > 0 ? Number((backupRounded / shmRttUs).toFixed(1)) : null;
     const liveLinuxConnected = Date.now() - this.lastLinuxPacketAt < 2000;
 
     const frame = this._buildFrame({
       seq,
-      primaryUs: this.lastPrimaryHandlerUs,
+      primaryUs: handler,
       backupRttUs: backupRounded,
       shmRttUs,
       shmSpeedupRatio,
       linuxRttUs: liveLinuxConnected ? this.lastLinuxRttUs : null,
-      drift: Number(drift.toFixed(5)),
-      activePriority:
-        typeof packet.priority === "number" && Number.isFinite(packet.priority)
-          ? packet.priority
-          : this.latched
-          ? 40
-          : 30,
-      cpuLoadPct: this.faults.cpu ? 94 : 14,
+      drift,
+      activePriority: Number.isFinite(packet.priority) ? packet.priority : null,
+      cpuLoadPct: null,
       verdict,
-      pulseFired: verdict !== "NOMINAL",
+      courseSource: Number.isFinite(packet.heading_rad) && ["primary", "backup"].includes(packet.course_source)
+        ? packet.course_source : null,
+      pulseFired: packet.pulse_sent === 1,
       source: "live_qemu",
     });
 
@@ -319,7 +322,7 @@ export class VernierEngine {
   }
 
   _buildFrame(data) {
-    const tUs = this.seq * 500;
+    const tUs = data.source === "live_qemu" ? null : this.seq * 500;
     let primaryStatus;
     if (data.source === "live_qemu") {
       primaryStatus =
@@ -335,13 +338,15 @@ export class VernierEngine {
         ? "FAULT"
         : "LOCKED";
     }
-    const backupStatus = this.latched ? "AUTHORITY" : "ARMED";
+    const backupStatus = data.source === "live_qemu"
+      ? data.courseSource === "backup" ? "SELECTED" : data.courseSource === "primary" ? "ARMED" : "UNKNOWN"
+      : this.latched ? "AUTHORITY" : "ARMED";
     const auditorStatus =
       data.verdict !== "NOMINAL" ||
       data.backupRttUs > SLA_DEADLINE_US ||
       data.drift > DRIFT_LIMIT ||
       (data.source !== "live_qemu" && this.faults.kill)
-        ? "VERIFIED_CATCH"
+        ? (data.source === "live_qemu" ? "FAULT_REPORTED" : "VERIFIED_CATCH")
         : "PASS";
 
     return {
@@ -372,7 +377,7 @@ export class VernierEngine {
   _pushLog(kind, message, deltaUs, priority, severity) {
     const entry = {
       id: `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
-      tUs: this.seq * 500,
+      tUs: this.mode === "live_qemu" ? null : this.seq * 500,
       kind,
       message,
       deltaUs,
@@ -396,13 +401,14 @@ export class VernierEngine {
 
     return {
       mode: this.mode,
-      clockCyclesHz: this.clockCyclesHz,
+      clockCyclesHz: this.mode === "live_qemu" ? null : this.clockCyclesHz,
       faults: { ...this.faults },
       latched: this.latched,
       latchReason: this.latchReason,
       latchCatchUs: this.latchCatchUs,
       lastRecoveryUs: this.lastRecoveryUs,
       liveConnected: Date.now() - this.lastLivePacketAt < 2000,
+      lastLivePacketAt: this.lastLivePacketAt || null,
       linuxConnected: Date.now() - this.lastLinuxPacketAt < 2000,
       stats: {
         avgUs: Number(avgUs.toFixed(2)),

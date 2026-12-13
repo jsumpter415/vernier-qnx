@@ -1,126 +1,95 @@
-# VERNIER Masterclass: 7-Step Microsecond Mutual-Watchdog Engineering on QNX 8.0
+# Follow a late reply from a QNX 8 process to a regression test
 
-**Time to complete:** ~35 minutes  
-**Target:** QNX Neutrino RTOS 8.0 (QNX Everywhere — QEMU `aarch64le` / `x86_64` or Raspberry Pi 4)  
-**Host:** macOS (Apple Silicon / Intel), Linux, or Windows
+**Goal** — distinguish a late message from a watchdog notification, then check what happened next. The host exercise uses only Node.js 20+ and a browser. The native exercise requires a licensed QNX SDP 8.0 environment, an isolated instrumented QNX 8 x86-64 guest, its shell and an approved way to transfer files. Use a disposable development guest. Do not run fault tests on a deployed system.
 
-In this 7-step QNX Everywhere Masterclass, you will build, run, stress-test, race against Linux CFS/EEVDF, self-heal, and forensically audit a **tri-layer mutual-watchdog system** on QNX 8.0 using native QNX Resource Managers (`io_read`, `io_write`, `procmgr_ability`), synchronous Message Passing (`MsgSend`/`MsgReply`), non-blocking Pulses (`MsgSendPulse`), `SCHED_FIFO` real-time priorities, a Phoenix process supervisor, and multi-core `tracelogger` `.kev` swimlane forensics.
+## 1. Read a trace before touching the target
 
----
+Run `npm start` at the project root and open [VERNIER](http://127.0.0.1:4800). Leave Replay selected. Choose **Try Sample Trace**, then **Swimlane**. The scope simulates telemetry. Log analyzes a separate training file.
 
-## Step 0: Set Up Your QNX Everywhere Environment on macOS
+Open [the sample](server/fixtures/sample_qnx8_trace.txt). Find the send at 2500.00 µs and the reply at 2774.40 µs. Subtract the timestamps. The 274.40 µs round trip exceeds the limit by 24.40 µs. The following pulse and deadline marker describe that same fault. Counting both the measurement and the marker as independent misses would double the result.
 
-1. Activate your free non-commercial license at [qnx.com/products/everywhere](https://www.qnx.com/products/everywhere).
-2. In **QNX Software Center (QSC)**, install:
-   - `QNX Software Development Platform 8.0` (`~/qnx800`)
-   - `QNX SDP 8.0 Linux Host Tools` (under *Manage Installation -> Available*)
-   - `QNX 8.0 Quick Start Target Image for QEMU`
-3. Install Homebrew QEMU on macOS:
-   ```bash
-   brew install qemu
-   ```
-4. Cross-compile VERNIER’s QNX 8.0 C binaries from macOS using our Ubuntu `linux/amd64` Docker wrapper:
-   ```bash
-   npm run qnx:build
-   ```
-   This produces `sentinel_resmgr`, `backup_watchdog`, `phoenix_supervisor`, and `vernier-fault` in `qnx-target/build/aarch64le/` (or `x86_64/`).
+**Host-only checkpoint** — Follow [the paired-file exercise](README.md) to reproduce the change in p99, and go to step 7 for the command-line check. Continue below to generate your own target recording.
 
----
+## 2. Build four programs and inspect the target
 
-## Step 1: Verify the 500µs Nominal Lock & Zero-Copy `/vernier_ring` SHM
-
-Start the host Flight Recorder:
-```bash
-npm start
-```
-Open `http://127.0.0.1:4800` (defaults to **Trace Replay** mode so you can inspect the instrument immediately, or switch to **QNX QEMU** once your target is booted).
-
-On your QNX 8.0 target, launch Layer 1 under the Phoenix supervisor:
-```sh
-./phoenix_supervisor 10.0.2.2 &
-./backup_watchdog 10.0.2.2 &
-```
-**What is happening inside the QNX microkernel:**
-- `sentinel_resmgr` registers `/dev/sentinel` via `resmgr_attach()` with a multi-core `thread_pool_create()` (`lo_water=2`, `hi_water=4`, `maximum=6`), maps a cache-line-aligned lock-free SPSC shared memory ring (`/vernier_ring`) via `shm_open()`/`mmap()`, and locks down privileges via `procmgr_ability()`.
-- `backup_watchdog` runs at `SCHED_FIFO` priority **40**, sends a `VERNIER_MSG_COURSE_CHECK` message every `500µs` via `MsgSendvs()`, and simultaneously drains `/vernier_ring` with `memory_order_acquire` to measure zero-copy SHM latency (`shm_rtt_us`) against synchronous `MsgSend` RTT.
-- Both processes timestamp every exchange with `ClockCycles()` and stamp markers into QNX’s kernel trace buffer via `TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, ...)`.
-
-**Verify on the oscilloscope:** CH1 (Primary) and CH2 (Backup RTT) stay comfortably below the `250µs` amber SLA ceiling, while the **Zero-Copy SHM** lower-bezel readout shows `~1.8–4.5µs` (~10× faster than synchronous IPC). Click **Audit .kev Trace** to run the independent `traceprinter` auditor.
-
----
-
-## Step 2: Inspect POSIX `/dev/sentinel` (`cat`, `echo`, and `devctl`)
-
-Because `/dev/sentinel` is a true QNX Resource Manager implementing `io_read`, `io_write`, `io_devctl`, and `iofunc_notify`, both standard POSIX shell tools and typed `devctl()` clients can inspect telemetry or inject faults:
+On a Linux host with the SDP environment sourced, run from the repository root
 
 ```sh
-cat /dev/sentinel
-vernier-fault stats
-echo "drift on" > /dev/sentinel
-cat /dev/sentinel
-echo "reset" > /dev/sentinel
+make -C qnx-target ARCH=x86_64 qnx
 ```
 
-**What to observe:**
-- `cat /dev/sentinel` returns live telemetry (`seq`, `handler_us`, `drift`, `priority`, `fault_mask`, `reset_epoch`).
-- `vernier-fault stats` invokes `devctl(fd, DCMD_VERNIER_GET_STATS, &stats, sizeof(stats), NULL)` to read typed kernel-level counters directly from the resource manager.
-- `echo "<fault> on|off" > /dev/sentinel` (`drift`, `cpu`, `prio`, `kill`, `reset`) toggles faults and triggers `iofunc_notify_trigger()` notifications.
-- After creating `/vernier_ring` and attaching `/dev/sentinel`, `sentinel_resmgr` calls `procmgr_ability()` to lock down its process capabilities while retaining only `PROCMGR_AID_PRIORITY` and `PROCMGR_AID_TRACE`.
+Alternatively on macOS with Docker, a licensed Linux-host SDP at ~/qnx/qnx800 or ~/qnx800, and the checkout shared with Docker, run `ARCH=x86_64 npm run qnx:build`. The wrapper creates the vernier-qnx-sdp8 image used by the optional decoder. For another SDP location set QNX_SDP_DIR. A filename ending in .kev alone does not supply a decoder.
 
----
+Boot your QNX 8 instrumented QEMU guest with two CPUs, networking and a writable /tmp. The optional x86 launcher expects a compatible disk and separate ifs.bin, QEMU installed and ports 2222 and 48002 free. On an isolated host with that image layout, run
 
-## Step 3: QNX vs. Linux CPU Starvation Showdown
-
-Click **Compare Linux** in the lower oscilloscope bezel to enable **CH4 · Linux CFS Baseline (µs)**, then throw the **CPU STARVATION** switch on the Left Control Bay (or run `vernier-fault cpu on` on QNX alongside `./qnx-target/scripts/run-linux-race.sh` on the host).
-
-A medium-priority burner saturates the CPU on both operating systems simultaneously:
-- **QNX 8.0 (`SCHED_FIFO`):** Strict preemptive priority scheduling guarantees that `/dev/sentinel` (prio 30) and `backup_watchdog` (prio 40) preempt the prio-22 burner instantaneously. CH1/CH2 remain locked well below `250µs`.
-- **Linux (`CFS/EEVDF`):** General-purpose fair scheduling introduces `800–4500µs` jitter spikes. Watch the dashed **CH4** trace smash straight through the `250µs` amber SLA hairline.
-
-**Expected result:** QNX maintains **NOMINAL LOCK** with zero missed deadlines while Linux breaches the SLA ceiling by an order of magnitude.
-
----
-
-## Step 4: Catch Priority Inversion in Microseconds
-
-Throw the **PRIORITY INVERSION** switch (or run `echo "prio on" > /dev/sentinel`).
-
-A low-priority thread (prio **10**) acquires `g_shared_bus_lock` while `/dev/sentinel` (prio **30**) waits on it. Because the mutex is initialized with `PTHREAD_PRIO_INHERIT`, the QNX microkernel temporarily boosts the holder to priority 30 (`THREAD:THPRIORITY` in `tracelogger`). When worst-case lock hold time pushes RTT past `250µs`, `backup_watchdog` (prio **40**) immediately fires a non-blocking `MsgSendPulse(VERNIER_PULSE_DEADLINE)` and latches **FAILOVER_DEADLINE_MISS**.
-
-**Verify with the Vernier Cursor:** Click **Freeze Sweep**, click the amber spike on the graticule (or press `←` / `→`), and read the exact `Δt` in microseconds along the lower bezel.
-
----
-
-## Step 5: Trap Silent Course Drift
-
-Click **Reset Watchdog Latch**, then throw **COURSE DRIFT** (or run `echo "drift on" > /dev/sentinel`).
-
-Primary continues replying fast (`<30µs`), but its trajectory slips `+0.085 rad` past the `0.015 rad` ceiling. Because the mutual-watchdog verifies both **timing** and **course state**, `backup_watchdog` catches the slip on the very next cycle (~27–40µs) and latches **FAILOVER_COURSE_DRIFT**.
-
----
-
-## Step 6: Phoenix Self-Healing on `KILL PRIMARY`
-
-Click **Reset Watchdog Latch**, then throw **KILL PRIMARY** (or run `echo "kill on" > /dev/sentinel`).
-
-`sentinel_resmgr` executes `_exit(99)` without cleanup:
-1. **Instant Failover (~20µs):** QNX’s synchronous IPC immediately unblocks `backup_watchdog`’s `MsgSendvs()` with an error status. `backup_watchdog` fires `VERNIER_PULSE_FAILOVER` and assumes **AUTHORITY** before a single control frame is lost.
-2. **Phoenix Self-Healing:** `phoenix_supervisor` (`SCHED_FIFO` prio **45**) detects the abnormal exit via `waitpid()`, stamps `VERNIER:PHOENIX_RESPAWN` into the kernel trace, and respawns `sentinel_resmgr` via `posix_spawn()`.
-3. **Automatic Re-Lock:** `backup_watchdog` reconnects to `/dev/sentinel`, measures `recovery_us`, stamps `VERNIER:PHOENIX_RELOCK`, and reports the recovery time into the Microkernel Event Ledger.
-
----
-
-## Step 7: Multi-Core `.kev` Swimlane Forensics & SHA-256 Proof Certificate Export
-
-Capture a real QNX 8.0 kernel trace from your Mac host:
-```bash
-npm run qnx:trace
+```sh
+QEMU_ARCH=x86_64 QNX_IMG="$HOME/qnx/vernier-vm/output/disk-qemu" QNX_IFS="$HOME/qnx/vernier-vm/output/ifs.bin" npm run qnx:qemu
 ```
-Or open the **LOG** folio on the right margin and **drag-and-drop** any `.kev` or `traceprinter` `.trace.txt` file directly into the recessed **DROP .KEV OR .TRACE.TXT CAPTURE** well (uploads `.kev` to `POST /api/trace/kev` for automatic Docker `traceprinter` decoding, and `.txt` to `POST /api/trace/ingest`).
 
-Switch the top Center Graticule bezel toggle from **SCOPE** to **SWIMLANE**:
-- Inspect **CPU 0 / CPU 1** multi-core `thread_pool_create()` execution spans color-coded by QNX priority and state.
-- Scrub the hairline cursor across VERNIER user-event markers (`COURSE_OK`, `SND_PULSE`, `THPRIORITY`, `FAILOVER_*`, `PHOENIX_RESPAWN`).
-- Verify the **IPC Message-Passing & Pulse Graph** along the lower strip showing exact IPC counts, `p50` latencies, and failover pulses between Primary, Backup, and Supervisor PIDs.
+Use your guest's own boot instructions for other image layouts. A prebuilt disk alone may lack the required instrumented kernel. Transfer the four executables from qnx-target/build/x86_64 into an empty /tmp/vernier directory on the guest. For example, after verifying the guest SSH host key and enabling approved SSH access, run on the host
 
-Finally, click **Export Proof (.MD)** or **Export Proof (.JSON)** inside the **LOG** folio audit strip to download a deterministic **SHA-256 Verification Proof Certificate** (`GET /api/proof/export?format=md|json`, stamped with `X-Vernier-SHA256`) summarizing IPC percentiles, zero-copy SHM speedup, Linux CFS jitter comparison, Phoenix recovery time, and trace audit markers.
+```sh
+ssh -p 2222 root@127.0.0.1 'mkdir -p /tmp/vernier'
+scp -P 2222 qnx-target/build/x86_64/* root@127.0.0.1:/tmp/vernier/
+```
+
+In the guest shell with the necessary scheduling and device permissions, run
+
+```sh
+cd /tmp/vernier
+./phoenix_supervisor 10.0.2.2 /tmp/vernier/sentinel_resmgr &
+sleep 1
+./backup_watchdog 10.0.2.2 250 &
+sleep 1
+./vernier-fault stats
+```
+
+The address assumes QEMU user networking. Use your host's reachable address for other isolated networks. Verify that /dev/sentinel exists and that seq advances across two stats requests. If it does not, check the target architecture, executable permissions and process startup before proceeding. Switch to **QNX QEMU** only after telemetry is available. A waiting or stale indicator means live measurements are unavailable.
+
+## 3. Establish the baseline
+
+On the guest run `tracelogger -w -s 3 -f /tmp/baseline.kev`. Preserve the recording. Inspect handler time separately from the watchdog's elapsed time around MsgSendvs. The latter includes waiting for the peer. The 500 µs pause between checks is separate from the 250 µs reply limit.
+
+## 4. Observe contention
+
+In Replay, turn on **Priority Inversion**, freeze the sweep and inspect the alert. Reset the latch before continuing. To study actual contention on an isolated guest, run `./vernier-fault prio on`, record another trace and run `./vernier-fault reset`. Compare thread priority transitions and round trips. Scheduling policy alone cannot establish a bound. If no miss occurred, retain that result.
+
+## 5. Check a fast but incorrect reply
+
+In the disposable guest, record one controlled drift interval
+
+```sh
+( sleep 1; ./vernier-fault drift on; sleep 1; ./vernier-fault drift off ) &
+tracelogger -w -s 3 -f /tmp/drift.kev
+./vernier-fault reset
+```
+
+Look for DRIFT_ONSET and DRIFT_DETECTED with the same sequence and transmit cycle. The interval measures detection. A deadline miss can take precedence over the drift alert. Inspect unmatched evidence before quoting a duration.
+
+## 6. Check restoration separately
+
+Optional, only in a disposable guest with Phoenix running. This deliberately terminates the test primary. Save prior work first.
+
+```sh
+( sleep 1; ./vernier-fault kill ) &
+tracelogger -w -s 4 -f /tmp/restart.kev
+./vernier-fault stats
+```
+
+Look for PHOENIX_RESPAWN and PHOENIX_RELOCK. A supervisor restart and a successful round trip answer different questions. In the JSON inspect auditSummary.handoff for software selections and incomplete incidents. Missing evidence remains unknown. Stop the disposable guest after transferring your files.
+
+## 7. Decode, inspect and reproduce
+
+Transfer your recording to the host. On a host with QNX traceprinter available, run
+
+```sh
+scp -P 2222 root@127.0.0.1:/tmp/drift.kev ./drift.kev
+traceprinter -f drift.kev > drift.trace.txt
+node bin/vernier-audit.mjs drift.trace.txt --sla 250 --proof-out drift.json
+```
+
+In **Log**, select the same decoded file and download JSON. For the macOS Docker setup, you can instead import the .kev file directly. The optional `npm run qnx:trace` records a new two-second trace over trusted SSH. It requires the Docker image, local SDP, trace tools in the guest, and a running recorder.
+
+Without a target, use `node bin/vernier-audit.mjs server/fixtures/delayed.trace.txt --proof-out delayed.json`. The expected exit is 1. Confirm one measured violation, no watchdog marker, and p99 of 320 µs. Compare sha256 with the browser export of that same file. A match establishes that the two paths produced the same report. It does not establish that every target event was recorded.
+
+Save copies before importing another recording. If the decoder is unavailable, transfer decoded text instead. If evidence is incomplete, extend the capture window and repeat the same workload. Preserve the original result.

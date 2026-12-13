@@ -6,6 +6,8 @@
  * thread priority inversions, and mutual-watchdog MsgSendPulse failovers.
  */
 
+import { createHash } from "node:crypto";
+
 export const SLA_DEADLINE_US = 250;
 export const DRIFT_LIMIT = 0.015;
 
@@ -22,7 +24,19 @@ export function parseTraceLine(rawLine, index = 0, cyclesPerSec = 1000000000) {
   const m = LINE_RE.exec(line);
   if (!m) return null;
 
-  const [, rawTime, unit, cpuStr, eventClass, eventName, detailStr] = m;
+  const [, rawTime, unit, cpuStr, eventClass, eventName, detail] = m;
+  let detailStr = detail;
+  // traceprinter can omit STR for a word-aligned, non-NUL-terminated marker.
+  // Only decode contiguous little-endian words with the VERNIER: prefix.
+  if (eventClass === "USREVENT" && /^,?\s*d0:0x4e524556\s+d1:0x3a524549\b/i.test(detail)) {
+    const words = [...detail.matchAll(/\bd(\d+):0x([0-9a-f]{8})\b/gi)];
+    if (words.length <= 32 && words.every((w, i) => Number(w[1]) === i)) {
+      const bytes = Buffer.alloc(words.length * 4);
+      words.forEach((word, i) => bytes.writeUInt32LE(parseInt(word[2], 16), i * 4));
+      const decoded = bytes.toString("latin1").replace(/\0+$/, "");
+      if (/^VERNIER:[A-Z_0-9]+( [a-z_]+=[\w.+-]+)*$/.test(decoded)) detailStr = decoded;
+    }
+  }
   let timeUs = 0;
   if (rawTime.includes(".") || unit) {
     const val = Number(rawTime);
@@ -57,7 +71,12 @@ export function parseTraceLine(rawLine, index = 0, cyclesPerSec = 1000000000) {
     tid: fields.tid ? Number(fields.tid) : null,
     priority: fields.priority ? Number(fields.priority) : fields.prio ? Number(fields.prio) : null,
     seq: fields.seq ? Number(fields.seq) : null,
-    measuredUs: fields.us
+    session: fields.session ?? null,
+    tx: fields.tx ?? null,
+    usesCycles: !unit && line.includes("t:0x"),
+    measuredUs: ["IPC_RTT", "FAILOVER_DEADLINE_MISS"].includes(vernierTag)
+      ? (/^\d+(?:\.\d+)?us$/.test(fields.rtt) ? Number(fields.rtt.slice(0, -2)) : null)
+      : fields.us
       ? Number(fields.us)
       : fields.rtt
       ? Number(fields.rtt.replace("us", ""))
@@ -338,7 +357,7 @@ export function buildIpcGraph(events) {
         if (matchIdx === -1) matchIdx = 0;
         const [send] = pendingSends.splice(matchIdx, 1);
         const rtt = Number((ev.timeUs - send.timeUs).toFixed(2));
-        if (rtt >= 0 && rtt < 50000) {
+        if (rtt >= 0) {
           const edge = getEdge(send.from, curId);
           edge.count += 1;
           edge.rtts.push(rtt);
@@ -395,6 +414,46 @@ export function buildIpcGraph(events) {
   };
 }
 
+// A receiver can run before the sender returns. Both must precede selection.
+// Use session strings to avoid losing precision on 64-bit ClockCycles IDs.
+function auditIncidents(events, clockHz) {
+  const stages = new Set(["FAULT_DETECTED", "PULSE_SENT", "PULSE_FAILED", "ACK_MISSING", "PULSE_RECEIVED",
+    "BACKUP_SELECTED", "PRIMARY_HEALTHY", "PRIMARY_SELECTED"]);
+  const groups = new Map();
+  const result = { completed: 0, incomplete: 0, sendFailures: 0, maxSelectionUs: null, incidents: [] };
+  for (const ev of events) {
+    const tag = ev.vernierTag;
+    if (!stages.has(tag) && !(ev.session && tag?.startsWith("FAILOVER_"))) continue;
+    if (!/^[1-9]\d{0,19}$/.test(ev.session) || !Number.isSafeInteger(ev.seq) || ev.seq < 1) {
+      result.incomplete++;
+      continue;
+    }
+    const id = ev.session + ":" + ev.seq;
+    const group = groups.get(id) ?? { times: {}, invalid: false };
+    const name = stages.has(tag) ? tag : "REPORT";
+    if (Object.hasOwn(group.times, name) || (ev.usesCycles && !clockHz) ||
+        ev.eventClass !== "USREVENT" || !Number.isFinite(ev.timeUs)) group.invalid = true;
+    group.times[name] = ev.timeUs;
+    if (name === "REPORT") group.reason = tag;
+    groups.set(id, group);
+  }
+  for (const [id, { times, invalid, reason }] of groups) {
+    const { FAULT_DETECTED: start, PULSE_SENT: sent, PULSE_RECEIVED: received,
+      BACKUP_SELECTED: selected, PRIMARY_HEALTHY: healthy, PRIMARY_SELECTED: restored } = times;
+    const failed = times.PULSE_FAILED !== undefined;
+    if (failed) result.sendFailures++;
+    const complete = !invalid && !failed && times.ACK_MISSING === undefined && start <= sent && start <= received &&
+      sent <= times.REPORT && times.REPORT <= selected && received <= selected &&
+      start < selected && selected < healthy && healthy <= restored;
+    if (complete) {
+      result.completed++;
+      result.maxSelectionUs = Math.max(result.maxSelectionUs ?? 0, Number((selected - start).toFixed(2)));
+    } else result.incomplete++;
+    result.incidents.push({ id, reason: reason ?? null, complete, timestampsUs: times });
+  }
+  return result;
+}
+
 /**
  * Audit a full QNX `traceprinter` capture and return independent verification proof.
  */
@@ -403,17 +462,18 @@ export function auditQnxTrace(traceText, options = {}) {
   const lines = traceText.split(/\r?\n/);
   const events = [];
 
-  let cyclesPerSec = 1000000000;
+  let clockCyclesHz = null;
   for (let i = 0; i < Math.min(lines.length, 40); i++) {
     const cycMatch = /TRACE_CYCLES_PER_SEC::\s*(\d+)/.exec(lines[i]);
     if (cycMatch) {
-      cyclesPerSec = Number(cycMatch[1]) || 1000000000;
+      const hz = Number(cycMatch[1]);
+      if (Number.isSafeInteger(hz) && hz > 0) clockCyclesHz = hz;
       break;
     }
   }
 
   for (let i = 0; i < lines.length; i++) {
-    const ev = parseTraceLine(lines[i], i + 1, cyclesPerSec);
+    const ev = parseTraceLine(lines[i], i + 1, clockCyclesHz ?? 1000000000);
     if (ev) events.push(ev);
   }
   events.sort((a, b) => a.timeUs - b.timeUs);
@@ -426,11 +486,17 @@ export function auditQnxTrace(traceText, options = {}) {
     }
   }
 
+  const driftPairs = new Map();
+  const directIpc = events.some(ev => ev.vernierTag === "IPC_RTT");
+  let invalidSamples = 0;
   const ipcLatenciesUs = [];
   const handlerLatenciesUs = [];
   const anomalies = [];
   const pendingSends = new Map();
+  const peerPids = new Set(events.filter(ev => ev.pid !== null && ev.vernierTag?.startsWith("FAILOVER_")).map(ev => ev.pid));
   let failoverPulses = 0;
+  let watchdogRttBreaches = 0;
+  let unmeasuredDeadlineMarkers = 0;
   let priorityBoosts = 0;
   let maxPrioritySeen = 0;
 
@@ -441,21 +507,43 @@ export function auditQnxTrace(traceText, options = {}) {
 
     const isVernierPid = vernierPids.size === 0 || ev.pid === null || vernierPids.has(ev.pid);
 
-    if (ev.eventClass === "COMM" && ev.eventName === "SND_MESSAGE" && isVernierPid) {
+    if (ev.vernierTag === "DRIFT_ONSET" || ev.vernierTag === "DRIFT_DETECTED") {
+      const key = ev.seq + ":" + ev.tx;
+      const pair = driftPairs.get(key) ?? {};
+      const field = ev.vernierTag === "DRIFT_ONSET" ? "start" : "end";
+      if (pair[field] !== undefined || !Number.isSafeInteger(ev.seq) || ev.seq < 0 ||
+          !/^[1-9]\d*$/.test(ev.tx) || (ev.usesCycles && !clockCyclesHz)) pair.invalid = true;
+      pair[field] = ev.timeUs;
+      driftPairs.set(key, pair);
+    }
+
+    // New peers time successful requests directly. Never count their COMM events twice.
+    if (ev.vernierTag === "IPC_RTT") {
+      if (!Number.isFinite(ev.measuredUs)) invalidSamples++;
+      else {
+        ipcLatenciesUs.push(ev.measuredUs);
+        if (ev.measuredUs > slaUs) anomalies.push({
+          type: "SLA_DEADLINE_MISS", timeUs: ev.timeUs, cpu: ev.cpu, seq: ev.seq,
+          measuredUs: ev.measuredUs, limitUs: slaUs,
+          detail: `Watchdog IPC took ${ev.measuredUs}µs (limit ${slaUs}µs)`,
+        });
+      }
+    } else if (!directIpc && ev.eventClass === "COMM" && ev.eventName === "SND_MESSAGE" && isVernierPid) {
       const key = `${ev.pid ?? 0}:${ev.tid ?? 0}`;
       pendingSends.set(key, ev.timeUs);
     } else if (ev.eventClass === "COMM" && ev.eventName === "REPLY_MESSAGE" && isVernierPid) {
-      // Prefer exact PID match; fallback to oldest pending VERNIER send when server PID replies to client PID
+      // A server can reply under a different PID. With multiple pending sends,
+      // only use a same-thread match and leave ambiguous replies unmatched.
       const exactKey = `${ev.pid ?? 0}:${ev.tid ?? 0}`;
       let matchedKey = pendingSends.has(exactKey) ? exactKey : null;
-      if (!matchedKey && pendingSends.size > 0) {
+      if (!matchedKey && pendingSends.size === 1) {
         matchedKey = pendingSends.keys().next().value;
       }
       if (matchedKey !== null) {
         const startUs = pendingSends.get(matchedKey);
         pendingSends.delete(matchedKey);
         const rtt = Number((ev.timeUs - startUs).toFixed(2));
-        if (rtt >= 0 && rtt < 50000) {
+        if (rtt >= 0) {
           ipcLatenciesUs.push(rtt);
           if (rtt > slaUs) {
             anomalies.push({
@@ -469,7 +557,7 @@ export function auditQnxTrace(traceText, options = {}) {
           }
         }
       }
-    } else if (ev.eventClass === "COMM" && ev.eventName === "SND_PULSE" && isVernierPid) {
+    } else if (ev.eventClass === "COMM" && ev.eventName === "SND_PULSE" && peerPids.has(ev.pid)) {
       failoverPulses++;
       anomalies.push({
         type: "WATCHDOG_PULSE",
@@ -492,6 +580,10 @@ export function auditQnxTrace(traceText, options = {}) {
     }
 
     if (ev.vernierTag) {
+      if (ev.vernierTag === "FAILOVER_DEADLINE_MISS") {
+        if (!Number.isFinite(ev.measuredUs) || ev.measuredUs < 0) unmeasuredDeadlineMarkers++;
+        else if (ev.measuredUs > slaUs) watchdogRttBreaches++;
+      }
       if (ev.measuredUs !== null && ev.vernierTag === "COURSE_OK") {
         handlerLatenciesUs.push(ev.measuredUs);
       }
@@ -514,28 +606,54 @@ export function auditQnxTrace(traceText, options = {}) {
     }
   }
 
-  const samples = ipcLatenciesUs.length ? ipcLatenciesUs : handlerLatenciesUs;
-  const sorted = [...samples].sort((a, b) => a - b);
+  const driftDetection = { samples: 0, unmatched: 0, maxUs: null };
+  for (const { start, end, invalid } of driftPairs.values()) {
+    if (invalid || !(end > start)) driftDetection.unmatched++;
+    else {
+      driftDetection.samples++;
+      driftDetection.maxUs = Math.max(driftDetection.maxUs ?? 0, Number((end - start).toFixed(2)));
+    }
+  }
+  const sorted = ipcLatenciesUs.sort((a, b) => a - b);
   const percentile = (p) => {
-    if (!sorted.length) return 0;
+    if (!sorted.length) return null;
     const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
-    return Number(sorted[idx].toFixed(2));
+    return sorted[idx];
   };
 
-  const maxUs = sorted.length ? sorted[sorted.length - 1] : 0;
+  const maxUs = sorted.length ? sorted[sorted.length - 1] : null;
   const slaBreaches = anomalies.filter((a) => a.type === "SLA_DEADLINE_MISS").length;
-  const hasCatch = failoverPulses > 0 || anomalies.some((a) => a.type.startsWith("FAILOVER_"));
+  const handoff = auditIncidents(events, clockCyclesHz);
+  const ipcTimeouts = events.filter(ev => ev.eventClass === "USREVENT" && ev.vernierTag === "IPC_TIMEOUT").length;
+  const ipcSla = ipcTimeouts > 0 || slaBreaches > 0 || watchdogRttBreaches > 0
+    ? "FAIL"
+    : sorted.length > 0 && !invalidSamples && unmeasuredDeadlineMarkers === 0 ? "PASS" : "INSUFFICIENT_EVIDENCE";
+  // Drift detection is distinct from successful pulse delivery or takeover.
+  const failoverMarkers = anomalies.filter((a) => a.type.startsWith("FAILOVER_")).length;
+  const failover = handoff.incomplete ? "INCOMPLETE_HANDOFF"
+    : handoff.completed ? "SOFTWARE_SELECTION_OBSERVED"
+    : failoverMarkers > 0 ? "OBSERVED_TIMING_UNVERIFIED" : "NOT_OBSERVED";
 
-  let verdict = "NOMINAL_LOCK";
-  if (slaBreaches > 0 && hasCatch) verdict = "FAULT_CAUGHT_WITHIN_BUDGET";
-  else if (hasCatch) verdict = "FAILOVER_VERIFIED";
-  else if (slaBreaches > 0) verdict = "UNCAUGHT_SLA_BREACH";
+  const verdict = ipcSla === "FAIL"
+    ? "IPC_SLA_BREACH"
+    : handoff.incomplete ? "INCOMPLETE_HANDOFF"
+    : driftDetection.unmatched ? "INCOMPLETE_DRIFT_EVIDENCE"
+    : ipcSla === "INSUFFICIENT_EVIDENCE"
+      ? "INSUFFICIENT_IPC_EVIDENCE"
+      : failoverMarkers > 0 ? "FAILOVER_OBSERVED" : "NOMINAL_LOCK";
 
   const swimlane = buildSwimlane(events);
   const ipcGraph = buildIpcGraph(events);
 
   return {
     verdict,
+    traceSha256: createHash("sha256").update(traceText).digest("hex"),
+    clockCyclesHz,
+    handoff,
+    ipcTimeouts,
+    driftDetection,
+    invalidSamples,
+    ipcSource: directIpc ? "WATCHDOG_RTT" : "COMM_PAIRS",
     eventCount: events.length,
     ipcSamples: sorted.length,
     handlerSamples: handlerLatenciesUs.length,
@@ -545,12 +663,18 @@ export function auditQnxTrace(traceText, options = {}) {
     maxUs,
     slaLimitUs: slaUs,
     slaBreaches,
-    failoverPulses,
+    ipcSla,
+    watchdogRttBreaches,
+    unmeasuredDeadlineMarkers,
+    failover,
+    failoverMarkers,
+    failoverPulses: peerPids.size ? failoverPulses : null,
     priorityBoosts,
     maxPrioritySeen,
     anomalies,
     swimlane,
     ipcGraph,
     events: events.slice(0, 200),
+    ...(options.includeIpcLatencies ? { ipcLatenciesUs: sorted } : {}),
   };
 }

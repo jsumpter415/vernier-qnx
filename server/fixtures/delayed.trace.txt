@@ -1,0 +1,5 @@
+# Synthetic teaching example. No device measurement.
+t:1000.00 us CPU:01 USREVENT :EVENT_11 pid:409618 tid:1 VERNIER:IPC_RTT seq=1 rtt=80.00us
+t:1500.00 us CPU:01 USREVENT :EVENT_11 pid:409618 tid:1 VERNIER:IPC_RTT seq=2 rtt=90.00us
+t:2000.00 us CPU:01 USREVENT :EVENT_11 pid:409618 tid:1 VERNIER:IPC_RTT seq=3 rtt=100.00us
+t:2500.00 us CPU:01 USREVENT :EVENT_11 pid:409618 tid:1 VERNIER:IPC_RTT seq=4 rtt=320.00us

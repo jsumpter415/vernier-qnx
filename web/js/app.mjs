@@ -1,9 +1,12 @@
+import { attachRuns } from "./runs.mjs";
 import { CODELAB_STEPS } from "./codelab-data.mjs";
 import { ScopeCanvas } from "./scope-canvas.mjs";
 import { SwimlaneCanvas } from "./swimlane-canvas.mjs";
 
 const state = {
   mode: "replay",
+  lastLivePacketAt: null,
+  streamConnected: false,
   viewMode: "scope", // "scope" | "swimlane"
   compareLinux: false,
   faults: { cpu: false, prio: false, drift: false, kill: false },
@@ -11,7 +14,7 @@ const state = {
   kernelLog: [],
   audit: null,
   frozen: false,
-  completedSteps: new Set(["step-baseline"]),
+  completedSteps: new Set(),
   activeLabStep: 0,
 };
 
@@ -26,6 +29,7 @@ const els = {
   scopeCanvas: document.getElementById("scope-canvas"),
   swimlaneCanvas: document.getElementById("swimlane-canvas"),
   clockHz: document.getElementById("clock-hz"),
+  controlStatus: document.getElementById("control-status"),
   annunciator: document.getElementById("annunciator"),
   annunciatorText: document.getElementById("annunciator-text"),
   catchBadge: document.getElementById("catch-badge"),
@@ -80,19 +84,19 @@ const els = {
 };
 
 function updateScopeReadouts(sample, isPinned) {
-  if (state.viewMode !== "scope" || !sample) return;
+  if (state.viewMode !== "scope" || !sample || !hasCurrentTelemetry()) return;
   els.valRtt.textContent = `${sample.backupRttUs.toFixed(2)} µs`;
   els.valRtt.classList.toggle("readout-val--amber", sample.backupRttUs > sample.slaLimitUs || sample.pulseFired);
 
-  els.valDrift.textContent = `${sample.drift.toFixed(4)} rad`;
+  els.valDrift.textContent = sample.drift == null ? "—" : `${sample.drift.toFixed(4)} rad`;
   els.valDrift.classList.toggle("readout-val--amber", sample.drift > sample.driftLimit);
 
-  els.valPrio.textContent = `PRIO ${sample.activePriority}`;
+  els.valPrio.textContent = sample.activePriority == null ? "—" : `PRIO ${sample.activePriority}`;
 
   if (els.valShm) {
     const shmUs = Number(sample.shmRttUs ?? 0);
     const ratio = Number(sample.shmSpeedupRatio ?? (shmUs > 0 ? sample.backupRttUs / shmUs : 0));
-    els.valShm.textContent = `${shmUs.toFixed(2)} µs · ${ratio.toFixed(1)}×`;
+    els.valShm.textContent = shmUs > 0 ? `${shmUs.toFixed(2)} µs · ${ratio.toFixed(1)}×` : "—";
   }
 
   if (state.compareLinux) {
@@ -107,7 +111,7 @@ function updateScopeReadouts(sample, isPinned) {
   }
 
   els.cursorHint.textContent = isPinned
-    ? `LOCKED CURSOR · SEQ #${sample.seq} · T=${sample.tUs}µs (ESC TO LIVE)`
+    ? `LOCKED CURSOR · SEQ #${sample.seq}${sample.tUs == null ? "" : " · simulated T=" + sample.tUs + "µs"} (ESC TO LIVE)`
     : "SCRUB GRATICULE FOR Δt VERNIER CURSOR";
 }
 
@@ -171,9 +175,8 @@ function setGraticuleView(mode) {
     els.keyCell3.textContent = "QNX Priority";
     els.keyCell4.textContent = "Peak / SLA";
     scope.resize();
-    if (state.history.length) {
-      updateScopeReadouts(state.history[state.history.length - 1], false);
-    }
+    if (!hasCurrentTelemetry()) renderUnavailableTelemetry();
+    else updateScopeReadouts(state.history.at(-1), false);
   } else {
     els.keyCell1.textContent = "Trace Offset";
     els.keyCell2.textContent = "Active Thread";
@@ -187,8 +190,42 @@ function setGraticuleView(mode) {
   }
 }
 
+function renderUnavailableTelemetry() {
+  const message = !state.streamConnected ? "Recorder disconnected"
+    : state.lastLivePacketAt ? "Live telemetry stale" : "Waiting for QNX target";
+  els.clockHz.textContent = "—";
+  els.annunciator.dataset.state = "waiting";
+  els.annunciatorText.textContent = message;
+  els.catchBadge.textContent = "No current telemetry";
+  els.busDelta.textContent = "Δ —";
+  for (const [plate, label] of [
+    [els.platePrimary, els.statusPrimary],
+    [els.plateBackup, els.statusBackup],
+    [els.plateAuditor, els.statusAuditor],
+  ]) {
+    plate.dataset.status = "OFFLINE";
+    label.textContent = "—";
+  }
+  if (state.viewMode === "scope") {
+    for (const label of [els.valRtt, els.valDrift, els.valPrio, els.valPeak, els.valShm, els.valLinux]) {
+      label.textContent = "—";
+    }
+  }
+  scope.setFrames([]);
+}
+
+function hasCurrentTelemetry() {
+  return state.streamConnected && (state.mode === "replay" ||
+    (state.lastLivePacketAt !== null && Date.now() - state.lastLivePacketAt < 2000));
+}
+
 function renderIntegrity(frame) {
+  if (!hasCurrentTelemetry()) {
+    renderUnavailableTelemetry();
+    return;
+  }
   if (!frame) return;
+  els.clockHz.textContent = state.mode === "replay" ? "Replay" : "Live";
   const { primary, backup, auditor } = frame.integrity;
 
   els.platePrimary.dataset.status = primary;
@@ -227,13 +264,47 @@ function renderFaultSwitches() {
   }
 }
 
-function renderAudit(audit) {
+const runs = attachRuns(readDownload);
+
+function renderAudit(audit, origin) {
   if (!audit) return;
+  if (state.audit?.traceSha256 !== audit.traceSha256) {
+    els.proofStatus.textContent = `Current trace · SHA-256 ${audit.traceSha256.slice(0, 12)}…`;
+  }
   state.audit = audit;
-  els.auditSamples.textContent = `${audit.ipcSamples} IPC · ${audit.eventCount} EV`;
-  els.auditVerdict.textContent = audit.verdict;
-  els.auditVerdict.dataset.warn = String(audit.verdict !== "NOMINAL_LOCK");
-  els.auditMetrics.textContent = `p50: ${audit.p50Us}µs · p99: ${audit.p99Us}µs · Pulses: ${audit.failoverPulses}`;
+  document.getElementById("audit-source").textContent = audit.trainingSample
+    ? "Training trace · independent of the scope"
+    : "Selected trace · independent of the scope";
+  runs.show(audit.traceSha256, false, audit.trainingSample ? "Training trace" : origin);
+  els.auditSamples.textContent = `${audit.ipcSamples} IPC samples · ${audit.eventCount} events`;
+  els.auditVerdict.textContent = {
+    PASS: "IPC within limit",
+    FAIL: "IPC limit exceeded",
+    INSUFFICIENT_EVIDENCE: "Insufficient IPC timing evidence",
+  }[audit.ipcSla] ?? "Audit status unavailable";
+  els.auditVerdict.dataset.warn = String(audit.ipcSla !== "PASS");
+  const timing = audit.ipcSamples > 0 ? `p50 ${audit.p50Us} µs · p99 ${audit.p99Us} µs · limit ${audit.slaLimitUs} µs` : "No matched IPC samples";
+  const failover = audit.failover === "SOFTWARE_SELECTION_OBSERVED"
+    ? `Backup output selected within ${audit.handoff.maxSelectionUs} µs of detection in this trace.`
+    : audit.failover === "INCOMPLETE_HANDOFF" ? "Some backup transitions could not be verified."
+    : audit.failoverMarkers > 0 ? "Failover observed. Catch time unverified." : "No watchdog failover marker observed.";
+  const watchdog = audit.watchdogRttBreaches > 0
+    ? ` The watchdog reported ${audit.watchdogRttBreaches} IPC deadline misses above the limit.` : "";
+  const unmeasured = audit.unmeasuredDeadlineMarkers > 0
+    ? " Some watchdog deadline markers lack an RTT measurement." : "";
+  const drift = audit.driftDetection;
+  const detection = drift?.samples ? ` Drift detected in up to ${drift.maxUs} µs across ${drift.samples} paired samples.` : "";
+  const gaps = drift?.unmatched ? ` ${drift.unmatched} drift requests could not be paired.` : "";
+  const invalid = audit.invalidSamples ? ` ${audit.invalidSamples} invalid round-trip measurements.` : "";
+  const h = audit.handoff;
+  const cycles = h && (h.completed || h.incomplete)
+    ? ` Software backup and return to primary — ${h.completed} complete, ${h.incomplete} incomplete.` : "";
+  if (h?.incomplete || drift?.unmatched) {
+    els.auditVerdict.dataset.warn = "true";
+    els.auditVerdict.textContent += " · Incomplete fault evidence";
+  }
+  const timeouts = audit.ipcTimeouts ? ` ${audit.ipcTimeouts} requests timed out.` : "";
+  els.auditMetrics.textContent = `${timing}. ${failover}${watchdog}${unmeasured}${detection}${gaps}${invalid}${cycles}${timeouts}`;
   swimlane.setAudit(audit);
 }
 
@@ -251,7 +322,7 @@ function renderLedger(entries) {
     const left = document.createElement("span");
     left.textContent = `${e.kind ?? "LOG"} · PRIO ${e.priority ?? 0}`;
     const right = document.createElement("span");
-    right.textContent = `T+${e.tUs ?? 0}µs`;
+    right.textContent = e.tUs == null ? "LIVE" : `T+${e.tUs}µs`;
     head.append(left, right);
 
     const msg = document.createElement("div");
@@ -281,7 +352,7 @@ function renderCodelab() {
     const titleSpan = document.createElement("span");
     titleSpan.textContent = `${step.stepNum}. ${step.title}`;
     const statusSpan = document.createElement("span");
-    statusSpan.textContent = done ? "VERIFIED" : "PENDING";
+    statusSpan.textContent = done ? "REVIEWED" : "OPEN";
     head.append(titleSpan, statusSpan);
 
     const summary = document.createElement("p");
@@ -298,7 +369,21 @@ function renderCodelab() {
     strong.textContent = "Expected: ";
     exp.append(strong, document.createTextNode(step.expected));
 
-    article.append(head, summary, cmd, exp);
+    const review = document.createElement("button");
+    review.type = "button";
+    review.className = "bezel-btn";
+    review.dataset.step = step.id;
+    review.textContent = done ? "Undo review" : "Mark as reviewed";
+    review.setAttribute("aria-label", review.textContent + " · " + step.title);
+    review.addEventListener("click", () => {
+      if (done) {
+        state.completedSteps.delete(step.id);
+        state.activeLabStep = idx;
+        renderCodelab();
+      } else markLabStepById(step.id, true);
+      els.codelabContainer.querySelector(`[data-step="${step.id}"]`).focus({ preventScroll: true });
+    });
+    article.append(head, summary, cmd, exp, review);
     frag.append(article);
   });
   els.codelabContainer.replaceChildren(frag);
@@ -310,10 +395,10 @@ function renderCodelab() {
   });
 }
 
-function markLabStepById(stepId) {
+function markLabStepById(stepId, reviewed = false) {
   const matchIdx = CODELAB_STEPS.findIndex((s) => s.id === stepId);
   if (matchIdx !== -1) {
-    state.completedSteps.add(stepId);
+    if (reviewed) state.completedSteps.add(stepId);
     if (matchIdx >= state.activeLabStep) {
       state.activeLabStep = Math.min(CODELAB_STEPS.length - 1, matchIdx + 1);
     }
@@ -324,9 +409,26 @@ function markLabStepById(stepId) {
 function markLabStepForFault(faultKey) {
   const matchIdx = CODELAB_STEPS.findIndex((s) => s.targetFault === faultKey);
   if (matchIdx !== -1) {
-    state.completedSteps.add(CODELAB_STEPS[matchIdx].id);
+    // Operating a switch only highlights the exercise. Review is explicit.
     state.activeLabStep = Math.min(CODELAB_STEPS.length - 1, matchIdx + 1);
     renderCodelab();
+  }
+}
+
+async function sendControl(url, body, errorMessage) {
+  els.controlStatus.textContent = "";
+  els.controlStatus.hidden = true;
+  try {
+    const snap = await postJson(url, url === "/api/fault" ? { ...body, mode: state.mode } : body);
+    // Connected clients apply ordered state events. A delayed HTTP reply can
+    // otherwise overwrite a newer mode or fault state received over the stream.
+    if (!state.streamConnected) applySnapshot(snap);
+    return true;
+  } catch (error) {
+    els.controlStatus.hidden = false;
+    els.controlStatus.textContent = error.status === 409
+      ? "Recorder mode changed. Check the selected target before retrying." : errorMessage;
+    return false;
   }
 }
 
@@ -336,11 +438,21 @@ async function postJson(url, body) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  return res.json();
+  const data = await res.json();
+  if (!res.ok) throw Object.assign(new Error("Recorder unavailable"), { status: res.status });
+  return data;
 }
 
 async function uploadTraceFile(file) {
   if (!file) return;
+  runs.pending();
+  els.proofStatus.textContent = "The previous result remains until this trace is audited.";
+  if (file.size > 32 * 1024 * 1024) {
+    els.traceDropwell.dataset.state = "error";
+    els.dropwellStatus.textContent = "Choose a trace of 32 MB or less.";
+    runs.finish(state.audit?.traceSha256);
+    return;
+  }
   const isKev = file.name.toLowerCase().endsWith(".kev");
   els.traceDropwell.dataset.state = "uploading";
   els.dropwellStatus.textContent = `UPLOADING ${file.name}...`;
@@ -356,9 +468,9 @@ async function uploadTraceFile(file) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Upload failed");
       if (data.audit) {
-        renderAudit(data.audit);
+        renderAudit(data.audit, "Imported file");
         els.traceDropwell.dataset.state = "ready";
-        els.dropwellStatus.textContent = `DECODED ${file.name} · ${data.audit.eventCount} EV · ${data.audit.verdict}`;
+        els.dropwellStatus.textContent = `DECODED ${file.name} · ${data.audit.eventCount} events`;
         markLabStepById("step-swimlane");
       } else if (data.error) {
         els.traceDropwell.dataset.state = "error";
@@ -376,14 +488,16 @@ async function uploadTraceFile(file) {
       });
       const audit = await res.json();
       if (!res.ok) throw new Error(audit.error || "Ingest failed");
-      renderAudit(audit);
+      renderAudit(audit, "Imported file");
       els.traceDropwell.dataset.state = "ready";
-      els.dropwellStatus.textContent = `AUDITED ${file.name} · ${audit.eventCount} EV · ${audit.verdict}`;
+      els.dropwellStatus.textContent = `AUDITED ${file.name} · ${audit.eventCount} events`;
       markLabStepById("step-swimlane");
     }
   } catch (err) {
     els.traceDropwell.dataset.state = "error";
     els.dropwellStatus.textContent = `ERR: ${err.message}`;
+  } finally {
+    runs.finish(state.audit?.traceSha256);
   }
 }
 
@@ -392,14 +506,32 @@ els.btnViewScope.addEventListener("click", () => setGraticuleView("scope"));
 els.btnViewSwimlane.addEventListener("click", () => setGraticuleView("swimlane"));
 
 // Wire Cryptographic Verification Proof Export (.MD / .JSON)
+// Never replay mutations. Retry a dropped GET with the same trace identity.
+async function readDownload(url) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      if (!response.ok) return { response };
+      return { response, blob: await response.blob() };
+    } catch (error) {
+      const transient = error instanceof TypeError || ["NetworkError", "TimeoutError"].includes(error?.name);
+      if (attempt === 2 || !transient) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)));
+    }
+  }
+}
+
 async function exportProof(format) {
   const fmt = format === "json" ? "json" : "md";
-  els.proofStatus.textContent = `EXPORTING PROOF (.${fmt.toUpperCase()})...`;
+  const trace = state.audit?.traceSha256;
+  if (!trace) return;
+  els.proofStatus.textContent = `Preparing audit (.${fmt.toUpperCase()})...`;
   try {
-    const res = await fetch(`/api/proof/export?format=${fmt}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const { response: res, blob } = await readDownload(`/api/proof/export?format=${fmt}&trace=${trace}`);
+    if (res.status === 409) throw new Error("The trace changed. Review the new result and retry.");
+    if (!res.ok) throw new Error("Download failed. Please retry.");
     const sha = res.headers.get("X-Vernier-SHA256") || "";
-    const blob = await res.blob();
+    if (trace !== state.audit?.traceSha256) throw new Error("The recording changed. Review it before downloading.");
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -409,10 +541,10 @@ async function exportProof(format) {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     els.proofStatus.textContent = sha
-      ? `PROOF .${fmt.toUpperCase()} · SHA-256 ${sha.slice(0, 12)}…`
-      : `PROOF .${fmt.toUpperCase()} DOWNLOADED`;
+      ? `AUDIT .${fmt.toUpperCase()} · SHA-256 ${sha.slice(0, 12)}…`
+      : `AUDIT .${fmt.toUpperCase()} DOWNLOADED`;
   } catch (err) {
-    els.proofStatus.textContent = `PROOF EXPORT ERR: ${err.message}`;
+    els.proofStatus.textContent = `Download failed. ${err.message}`;
   }
 }
 
@@ -466,44 +598,45 @@ els.traceDropwell.addEventListener("drop", (e) => {
 for (const [key, input] of Object.entries(els.switches)) {
   input.addEventListener("change", async () => {
     const active = input.checked;
-    state.faults[key] = active;
-    renderFaultSwitches();
-    if (active) markLabStepForFault(key);
-    await postJson("/api/fault", { fault: key, active });
+    const applied = await sendControl("/api/fault", { fault: key, active }, "Fault switch update failed. Try again.");
+    if (!applied) renderFaultSwitches();
+    if (applied && active) markLabStepForFault(key);
   });
 }
 
 els.btnReset.addEventListener("click", async () => {
-  await postJson("/api/fault", { action: "reset" });
+  await sendControl("/api/fault", { action: "reset" }, "Reset failed. Try again.");
 });
 
-els.btnReplay.addEventListener("click", async () => {
-  state.mode = "replay";
-  els.btnReplay.setAttribute("aria-pressed", "true");
-  els.btnLive.setAttribute("aria-pressed", "false");
-  await postJson("/api/mode", { mode: "replay" });
-});
-
-els.btnLive.addEventListener("click", async () => {
-  state.mode = "live_qemu";
-  els.btnReplay.setAttribute("aria-pressed", "false");
-  els.btnLive.setAttribute("aria-pressed", "true");
-  await postJson("/api/mode", { mode: "live_qemu" });
-});
+for (const [button, mode] of [[els.btnReplay, "replay"], [els.btnLive, "live_qemu"]]) {
+  button.addEventListener("click", async () => {
+    await sendControl("/api/mode", { mode }, "Mode change failed. Try again.");
+  });
+}
 
 els.btnFreeze.addEventListener("click", () => {
   state.frozen = !state.frozen;
   els.btnFreeze.setAttribute("aria-pressed", String(state.frozen));
   els.btnFreeze.textContent = state.frozen ? "Resume Sweep" : "Freeze Sweep";
   scope.setFrozen(state.frozen);
+  if (!state.frozen) renderIntegrity(state.history.at(-1));
 });
 
 els.btnAuditSample.addEventListener("click", async () => {
-  const res = await fetch("/api/trace/sample");
-  const audit = await res.json();
-  renderAudit(audit);
   selectFolio("log");
-  markLabStepById("step-baseline");
+  els.auditVerdict.scrollIntoView({ block: "nearest" });
+  try {
+    runs.pending();
+    const res = await fetch("/api/trace/sample", { method: "POST" });
+    if (!res.ok) throw new Error("Sample unavailable");
+    renderAudit(await res.json(), "Bundled sample");
+    els.dropwellStatus.textContent = "Showing the bundled sample trace.";
+    markLabStepById("step-baseline");
+  } catch {
+    els.dropwellStatus.textContent = "Could not load the sample. Try again or import a trace.";
+  } finally {
+    runs.finish(state.audit?.traceSha256);
+  }
 });
 
 if (els.btnCaptureLive) {
@@ -512,11 +645,12 @@ if (els.btnCaptureLive) {
     els.btnCaptureLive.textContent = "Capturing…";
     els.btnCaptureLive.disabled = true;
     try {
+      runs.pending();
       const res = await fetch("/api/trace/capture", { method: "POST" });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Capture failed");
       if (data.audit) {
-        renderAudit(data.audit);
+        renderAudit(data.audit, "Target capture");
         setGraticuleView("swimlane");
         selectFolio("log");
         markLabStepById("step-swimlane");
@@ -534,6 +668,7 @@ if (els.btnCaptureLive) {
         els.dropwellStatus.textContent = err?.message || "QNX SSH capture unavailable";
       }
     } finally {
+      runs.finish(state.audit?.traceSha256);
       els.btnCaptureLive.textContent = prev;
       els.btnCaptureLive.disabled = false;
     }
@@ -541,69 +676,97 @@ if (els.btnCaptureLive) {
 }
 
 // Notched Folio Tabs
+const tabs = [...document.querySelectorAll(".folio-tabs [role=tab]")];
 function selectFolio(which) {
-  const isLog = which === "log";
-  els.tabLog.setAttribute("aria-selected", String(isLog));
-  els.tabLab.setAttribute("aria-selected", String(!isLog));
-  els.sheetLog.hidden = !isLog;
-  els.sheetLab.hidden = isLog;
+  for (const tab of tabs) {
+    const active = tab.id === "tab-" + which;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
+  }
 }
-els.tabLog.addEventListener("click", () => selectFolio("log"));
-els.tabLab.addEventListener("click", () => selectFolio("lab"));
+const compact = matchMedia("(max-width: 68rem)");
+function orientTabs() {
+  tabs[0].parentElement.setAttribute("aria-orientation", compact.matches ? "horizontal" : "vertical");
+}
+orientTabs();
+compact.addEventListener("change", orientTabs);
+tabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => selectFolio(tab.id.slice(4)));
+  tab.addEventListener("keydown", event => {
+    const next = (index + 1) % tabs.length;
+    const prev = (index + tabs.length - 1) % tabs.length;
+    const destination = { ArrowRight: next, ArrowDown: next, ArrowLeft: prev,
+      ArrowUp: prev, Home: 0, End: tabs.length - 1 }[event.key];
+    if (destination === undefined) return;
+    event.preventDefault();
+    tabs[destination].focus();
+    tabs[destination].click();
+  });
+});
 
-// Live SSE Stream
+function applySnapshot(snap) {
+  if (state.mode !== snap.mode && state.frozen) {
+    state.frozen = false;
+    els.btnFreeze.setAttribute("aria-pressed", "false");
+    els.btnFreeze.textContent = "Freeze Sweep";
+    scope.setFrozen(false);
+  }
+  state.mode = snap.mode;
+  document.getElementById("ledger-source").textContent = snap.mode === "replay" ? "REPLAY" : "QNX";
+  state.faults = snap.faults;
+  state.history = snap.history || [];
+  state.lastLivePacketAt = snap.lastLivePacketAt;
+  els.btnReplay.setAttribute("aria-pressed", String(state.mode === "replay"));
+  els.btnLive.setAttribute("aria-pressed", String(state.mode === "live_qemu"));
+  renderFaultSwitches();
+  renderLedger(snap.kernelLog);
+  scope.setFrames(state.history);
+  renderIntegrity(snap.latest ? {
+    ...snap.latest,
+    latched: snap.latched,
+    latchReason: snap.latchReason,
+    latchCatchUs: snap.latchCatchUs,
+    lastRecoveryUs: snap.lastRecoveryUs,
+  } : null);
+}
+
 function connectStream() {
   const es = new EventSource("/api/stream");
-
   es.addEventListener("init", (ev) => {
-    const data = JSON.parse(ev.data);
-    state.mode = data.mode;
-    state.faults = data.faults;
-    state.history = data.history || [];
-    state.kernelLog = data.kernelLog || [];
+    const snap = JSON.parse(ev.data);
+    state.streamConnected = true;
+    applySnapshot(snap);
+    renderAudit(snap.audit);
+  });
 
-    els.btnReplay.setAttribute("aria-pressed", String(state.mode === "replay"));
-    els.btnLive.setAttribute("aria-pressed", String(state.mode === "live_qemu"));
-    renderFaultSwitches();
-    renderIntegrity(data.latest);
-    renderLedger(state.kernelLog);
-    renderAudit(data.audit);
-    scope.setFrames(state.history);
+  es.addEventListener("error", () => {
+    state.streamConnected = false;
+    renderUnavailableTelemetry();
   });
 
   es.addEventListener("frame", (ev) => {
     const { frame, faults, kernelLog } = JSON.parse(ev.data);
+    if (frame.source !== state.mode) return;
+    if (state.mode === "live_qemu") state.lastLivePacketAt = frame.ts;
     state.faults = faults;
     state.history.push(frame);
     if (state.history.length > 240) state.history.shift();
     renderFaultSwitches();
-    renderIntegrity(frame);
     if (kernelLog) renderLedger(kernelLog);
     scope.setFrames(state.history);
+    renderIntegrity(frame);
   });
 
-  es.addEventListener("state", (ev) => {
-    const snap = JSON.parse(ev.data);
-    state.mode = snap.mode;
-    state.faults = snap.faults;
-    els.btnReplay.setAttribute("aria-pressed", String(state.mode === "replay"));
-    els.btnLive.setAttribute("aria-pressed", String(state.mode === "live_qemu"));
-    renderFaultSwitches();
-    if (snap.latest) {
-      renderIntegrity({
-        ...snap.latest,
-        latched: snap.latched,
-        latchReason: snap.latchReason,
-        latchCatchUs: snap.latchCatchUs,
-        lastRecoveryUs: snap.lastRecoveryUs,
-      });
+  es.addEventListener("state", (ev) => applySnapshot(JSON.parse(ev.data)));
+  es.addEventListener("audit", (ev) => renderAudit(JSON.parse(ev.data)));
+
+  setInterval(() => {
+    if (state.mode === "live_qemu" && state.lastLivePacketAt &&
+        Date.now() - state.lastLivePacketAt >= 2000 && els.annunciator.dataset.state !== "waiting") {
+      renderUnavailableTelemetry();
     }
-    renderLedger(snap.kernelLog);
-  });
-
-  es.addEventListener("audit", (ev) => {
-    renderAudit(JSON.parse(ev.data));
-  });
+  }, 250);
 }
 
 renderCodelab();

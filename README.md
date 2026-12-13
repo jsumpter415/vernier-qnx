@@ -1,57 +1,85 @@
-# VERNIER — QNX 8.0 Microsecond Mutual-Watchdog & Kernel Flight Recorder
+# VERNIER · Find the late reply in a QNX 8 trace
 
-**VERNIER** is a tri-layer mutual-verification system built for the **QNX Global Hackathon (QNX 8.0 / QNX Everywhere)**. Each layer independently checks the others on a microsecond cadence so no real-time process can drift off course, miss a deadline, or silently stall without being caught and proven in the microkernel event trace.
+A controller can usually reply quickly and still miss a deadline. VERNIER reads QNX kernel events, checks message round trips against a time limit and exports the evidence behind its verdict.
 
-## Tri-Layer Architecture
+[MIT license](LICENSE) · [Seven-step codelab](CODELAB.md) · [QNX build and run instructions](CODELAB.md#2-build-four-programs-and-inspect-the-target)
 
-1. **Layer 1 — QNX 8.0 Multi-Core Mutual-Watchdog, Zero-Copy SHM & Phoenix Core (`qnx-target/`)**
-   - `sentinel_resmgr.c`: Multi-core QNX Resource Manager (`/dev/sentinel`) using `thread_pool_create()` / `thread_pool_start()`, `io_read` (`cat /dev/sentinel`), `io_write` (`echo "drift on" > /dev/sentinel`), `io_devctl` (`DCMD_VERNIER_GET_STATS`, `DCMD_VERNIER_SET_FAULT`, `DCMD_VERNIER_RESET`), `iofunc_notify` async wakeups, cache-line-aligned (`_Alignas(64)`) lock-free `/vernier_ring` shared memory (`shm_open` + `mmap`), `PTHREAD_PRIO_INHERIT`, and `procmgr_ability()` least-privilege sandboxing.
-   - `backup_watchdog.c`: Paired `SCHED_FIFO` priority 40 peer cross-checking `/dev/sentinel` every `500µs` via `MsgSendvs`, draining `/vernier_ring` with `memory_order_acquire` to measure live `shm_rtt_us`, firing rising-edge `MsgSendPulse` failovers (drained by a prio-40 `MsgReceivePulse` thread), and recording `recovery_us` (`VERNIER:PHOENIX_RELOCK`) on respawn.
-   - `phoenix_supervisor.c`: `SCHED_FIFO` priority 45 supervisor (`posix_spawn` + `waitpid`) that respawns `/dev/sentinel` in ~18ms on `_exit(99)` and stamps `VERNIER:PHOENIX_RESPAWN`.
-   - `fault_injector.c`: QNX CLI (`vernier-fault <cpu|prio|drift|kill|reset|stats>`) supporting both `_IO_MSG` fault injection and typed `devctl(DCMD_VERNIER_GET_STATS)`.
-   - **Linux CFS Baseline (`linux-baseline/`):** Portable POSIX C peer (`linux_watchdog.c` + `qnx-target/scripts/run-linux-race.sh`) streaming Ubuntu Linux CFS/EEVDF jitter over UDP `:48003` (controlled via `:48004`) for a live side-by-side QNX 8.0 vs. Linux CPU Starvation showdown.
+| Reviewer setup | What to use |
+|---|---|
+| Category | Developer Tooling & Host Tools |
+| Host | Node.js 20+ and a desktop browser. Run `npm start` in the project root. |
+| Native target | QNX Neutrino 8.0 in a two-CPU x86-64 QEMU guest |
+| Toolchain | QNX SDP 8.0, qcc with `-Vgcc_ntox86_64`, GNU Make |
+| Native build | With the SDP environment active, run `make -C qnx-target ARCH=x86_64 qnx`. |
+| Native run | [Transfer the four programs, launch the supervisor and watchdog, and check the device](CODELAB.md#2-build-four-programs-and-inspect-the-target). |
+| QNX integration | [Resource manager](qnx-target/src/sentinel_resmgr.c), [watchdog](qnx-target/src/backup_watchdog.c), [trace analysis](server/trace-parser.mjs) |
 
-2. **Layer 2 — Independent Kernel Flight Recorder, `.kev` Auto-Decoder, Swimlane & SHA-256 CI Proof (`server/`)**
-   - `trace-parser.mjs`: Parses real QNX 8.0 `traceprinter` output (`TRACE_CYCLES_PER_SEC`, `COMM`, `THREAD`, `USREVENT`), audits `p50`/`p99` IPC latency and SLA breaches, and generates `buildSwimlane()` (multi-core CPU0/CPU1 thread bands) + `buildIpcGraph()`.
-   - `proof-export.mjs` & `server.mjs`: Zero-dependency Node.js server streaming live telemetry via SSE (`:4800`), listening for QNX 8.0 (`:48001`) and Linux CFS (`:48003`) UDP telemetry, auto-decoding uploaded `.kev` files via Docker `traceprinter` (`POST /api/trace/kev`), and exporting deterministic **SHA-256 CI Verification Certificates** (`GET /api/proof/export?format=md|json`).
+During the hackathon I added watchdog timing and recovery checks, separated simulated telemetry from file evidence, and built a saved-run comparison with reproducible exports. The repository includes all three training inputs. The SDK and guest image are supplied separately by QNX.
 
-3. **Layer 3 — Phosphor Oscilloscope, Multi-Core Swimlane & 7-Step Masterclass (`web/` + `CODELAB.md`)**
-   - An avionics flight-test rack interface with guarded fault switches, a 4-channel oscilloscope (`CH1 Primary`, `CH2 Backup RTT`, `CH3 QNX Priority`, `CH4 Compare Linux CFS`), live **Zero-Copy SHM** (`shm_rtt_us` + speedup factor) readout, `SCOPE`/`SWIMLANE` multi-core kernel analyzer, `.kev / .trace.txt` drag-and-drop well, **Export Proof (.MD / .JSON)** plungers, and a **7-step QNX Everywhere Masterclass Codelab**.
+**Try it in two minutes.** Use Node.js 20 or later and a desktop browser. The local exercise needs no account, package installation, Docker or target hardware. From this folder run
 
-## Evidence of QNX 8.0 Use
-
-| Artifact | QNX 8.0 Primitive / Connection |
-| --- | --- |
-| `qnx-target/src/sentinel_resmgr.c` | `resmgr_attach("/dev/sentinel")`, `dispatch_create`, `MsgReply`, `ClockCycles()`, `SYSPAGE_ENTRY(qtime)`, `TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT)`, `SCHED_FIFO`, `PTHREAD_PRIO_INHERIT` |
-| `qnx-target/src/backup_watchdog.c` | `ChannelCreate(_NTO_CHF_FIXED_PRIORITY)`, `ConnectAttach`, `MsgSendvs`, `MsgSendPulse`, `ClockCycles()`, `TraceEvent` |
-| `qnx-target/src/fault_injector.c` | `_IO_MSG` custom QNX IPC subtype dispatch to `/dev/sentinel` |
-| `qnx-target/Makefile` & `scripts/` | `qcc -Vgcc_ntoaarch64le` / `-Vgcc_ntox86_64`, Docker Linux Host Tools wrapper for macOS, QEMU `virt-8.2` QNX 8.0 Quick Start launcher, `tracelogger -w` + `traceprinter` capture script |
-| `server/trace-parser.mjs` | Parses authentic QNX 8.0 `traceprinter` classes (`COMM:SND_MESSAGE`, `COMM:REPLY_MESSAGE`, `COMM:SND_PULSE`, `THREAD:THPRIORITY`, `USREVENT`) |
-
-## Quick Start (Host Flight Recorder — Runs Immediately)
-
-```bash
-npm test
+```sh
 npm start
-# Open http://127.0.0.1:4800
 ```
 
-## Building & Running on Real QNX 8.0 (macOS + QNX Everywhere)
+Open [the local recorder](http://127.0.0.1:4800). On macOS you can also run **Start VERNIER.command**. Stop the recorder with Control-C.
 
-1. Install **QNX SDP 8.0** + **Linux Host Tools** + **Quick Start QEMU Image** via QNX Software Center into `~/qnx800`.
-2. Install QEMU on macOS: `brew install qemu`
-3. Cross-compile the QNX 8.0 binaries via Docker:
-   ```bash
-   npm run qnx:build
-   ```
-4. Boot the QNX 8.0 Quick Start QEMU image:
-   ```bash
-   QNX_IMG=~/qnx800/quickstart/qnx800-qemu-aarch64.img npm run qnx:qemu
-   ```
-5. Copy `qnx-target/build/<ARCH>/*` (matching your QEMU target architecture: `x86_64` or `aarch64le`) to the target, start `phoenix_supervisor` and `backup_watchdog`, and switch **VERNIER** to **QNX QEMU** mode.
-6. Capture and audit a live kernel trace:
-   ```bash
-   npm run qnx:trace
-   ```
+1. Leave **Replay (simulated)** selected. Choose **Try Sample Trace** and look at **Log**. The scope simulates current activity. Log analyzes a separate file. The sample deliberately fails because one of four round trips took 274.4 µs against a 250 µs limit.
+2. Choose **Swimlane** to inspect the CPU lanes. In Log, choose **Select Trace File** and load [baseline.trace.txt](server/fixtures/baseline.trace.txt). Open **Runs**, enter **Bench 01**, and save.
+3. Return to Log. Load [delayed.trace.txt](server/fixtures/delayed.trace.txt). Save it under the same project. Compare the reports, then choose **Download Audit (.JSON)** in Log.
 
-See [CODELAB.md](./CODELAB.md) for the full step-by-step hands-on tutorial.
+| Training input | Round trips in µs | Reported p50 | p99 | Above 250 µs |
+|---|---|---:|---:|---:|
+| Baseline | 80, 90, 100, 110 | 100 | 110 | 0 |
+| Delayed | 80, 90, 100, 320 | 100 | 320 | 1 |
+
+The last reply exceeds the limit by 70 µs. The change between runs is **+210 µs**. The parser selects the value at zero-based index floor(p × sample count), capped at the last index. For four values, p50 is the upper middle value and p99 is the maximum. These tiny training files teach the calculation. They cannot estimate hardware performance.
+
+![Training file displayed in the QNX event swimlane and message graph](docs/swimlane.jpg)
+
+[View the saved comparison showing a 210 µs increase](docs/comparison.jpg)
+
+## Reproduce the browser verdict
+
+```sh
+npm test
+node bin/vernier-audit.mjs server/fixtures/baseline.trace.txt --proof-out baseline.json
+node bin/vernier-audit.mjs server/fixtures/delayed.trace.txt --proof-out delayed.json
+```
+
+Expect exit 0 then exit 1. The second command writes its report before signaling the deadline breach. Compare the top-level sha256 value in delayed.json with the downloaded JSON. It identifies the canonical report payload. The nested traceSha256 identifies the input text. Neither is a signature. The shortcut `npm run audit` checks the separate 20-event teaching sample and should exit 1.
+
+## Build for QNX 8.0
+
+Follow [the seven-step lab](CODELAB.md) for an x86-64 QEMU guest, capture instructions and troubleshooting. With a licensed QNX SDP 8.0 environment active on a Linux build host, use
+
+```sh
+make -C qnx-target ARCH=x86_64 qnx
+# For an ARM64 target use ARCH=aarch64le instead.
+```
+
+The [Makefile](qnx-target/Makefile) selects qcc targets gcc_ntox86_64 or gcc_ntoaarch64le. The repository supplies source. Bring your own SDP, QNX image and approved recordings.
+
+| Follow the evidence | Implementation |
+|---|---|
+| Register /dev/sentinel, handle requests and write trace markers | [Resource manager](qnx-target/src/sentinel_resmgr.c) |
+| Time MsgSendvs with ClockCycles, signal a fault with MsgSendPulse | [Watchdog](qnx-target/src/backup_watchdog.c) |
+| Restart the primary after an exit | [Supervisor](qnx-target/src/phoenix_supervisor.c) |
+| Pair events and distinguish late replies from missing evidence | [Trace parser](server/trace-parser.mjs) |
+| Produce the same report in the browser and CLI | [Report builder](server/proof-export.mjs) |
+
+## How to read a result
+
+Use direct IPC_RTT events when available. Older traces fall back to inferred COMM pairs. A deadline marker may refer to the same event as a measured miss. Never add the counts. Detection, pulse receipt, software selection and restoration are separate events. A pulse alone cannot establish takeover time. No report establishes physical actuation, a worst-case timing guarantee or safety certification.
+
+The swimlane is a preview of up to 400 spans and 250 markers. The audit processes the full accepted input. Insufficient timing evidence, incomplete handoffs, unmatched drift evidence and invalid input can all produce exit 1. Inspect the report or error before interpreting it.
+
+## Local operation and privacy
+
+Use a trusted development workstation and an isolated guest. Keep the recorder local. Tabs share the active audit and controls. Live controls affect the connected guest. Use one import at a time and files up to 32 MB. Text imports need only Node. Raw .kev decoding requires configured QNX tools and Docker. Keep originals separately because the recorder reuses local capture paths.
+
+Runs saves reports in this browser profile at this address. Download reports before clearing site data. The default sample is excluded from comparisons. The two teaching files can be compared deliberately. Use separate project names for hardware tests, and match workload, configuration and source before comparing p99.
+
+Run `npm run soak -- 90` for a short isolated replay check. It exercises the local APIs without operating a QNX target. Use bounded concurrency and reuse connections in bulk clients.
+
+[MIT license](LICENSE) covers the project source. Obtain third-party tools and target images separately.

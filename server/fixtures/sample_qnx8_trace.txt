@@ -1,5 +1,4 @@
-# QNX Neutrino 8.0 traceprinter capture — VERNIER Tri-Layer Mutual Watchdog
-# Target: aarch64le QNX 8.0.0 (QEMU virt-8.2, 2x Cortex-A57, ClockCycles normalized to µs)
+# Training exercise in QNX traceprinter format. Times in microseconds.
 t:1000.00 us CPU:00 USREVENT :EVENT_10 pid:409612 tid:1 VERNIER:SENTINEL_BOOT seq=0 us=0.00
 t:1500.00 us CPU:01 THREAD   :THRUNNING pid:409618 tid:1 priority:40
 t:1504.20 us CPU:01 COMM     :SND_MESSAGE pid:409618 tid:1 scoid:0x40000001

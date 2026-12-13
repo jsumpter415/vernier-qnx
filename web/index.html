@@ -4,12 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VERNIER — QNX 8.0 Microsecond Mutual-Watchdog & Flight Recorder</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Space+Grotesk:wght@600;700&display=swap"
-    rel="stylesheet"
-  />
   <link rel="stylesheet" href="/styles/tokens.css" />
   <link rel="stylesheet" href="/styles/instrument.css" />
 </head>
@@ -19,29 +13,30 @@
     <aside class="control-bay" aria-label="Target Control and Fault Injection Rack">
       <section class="rack-shelf" aria-labelledby="shelf-link-heading">
         <h1 class="instrument-title">VERNIER</h1>
-        <p class="instrument-subtitle">QNX 8.0 · 500µs Mutual Watchdog</p>
+        <p class="instrument-subtitle">QNX 8.0 · Deadline auditor</p>
 
         <h2 id="shelf-link-heading" class="shelf-heading">
           <span>Target Link</span>
-          <span id="clock-hz" class="clock-readout">1.000 GHz</span>
+          <span id="clock-hz" class="clock-readout">—</span>
         </h2>
 
         <div class="mode-rack" role="group" aria-label="Telemetry source">
           <button id="btn-mode-replay" type="button" class="bezel-btn" aria-pressed="true">
-            Trace Replay
+            Replay (simulated)
           </button>
           <button id="btn-mode-live" type="button" class="bezel-btn" aria-pressed="false">
             QNX QEMU
           </button>
         </div>
 
-        <div id="annunciator" class="annunciator" data-state="nominal" role="status" aria-live="polite">
+        <div id="annunciator" class="annunciator" data-state="waiting" role="status" aria-live="polite">
           <span class="annunciator-lamp">
             <span class="lamp-dot" aria-hidden="true"></span>
-            <span id="annunciator-text">NOMINAL LOCK</span>
+            <span id="annunciator-text">Connecting to recorder</span>
           </span>
           <span id="catch-badge" class="clock-readout">SLA 250µs</span>
         </div>
+        <div id="control-status" class="clock-readout" role="status" hidden></div>
       </section>
 
       <section class="rack-shelf" aria-labelledby="shelf-integrity-heading">
@@ -51,17 +46,17 @@
         </h2>
 
         <div class="integrity-stack">
-          <div id="plate-primary" class="layer-plate" data-status="LOCKED">
+          <div id="plate-primary" class="layer-plate" data-status="UNKNOWN">
             <span class="layer-name">1 · /dev/sentinel</span>
-            <span id="status-primary" class="layer-status">LOCKED</span>
+            <span id="status-primary" class="layer-status">—</span>
           </div>
-          <div id="plate-backup" class="layer-plate" data-status="ARMED">
+          <div id="plate-backup" class="layer-plate" data-status="UNKNOWN">
             <span class="layer-name">2 · BACKUP PEER</span>
-            <span id="status-backup" class="layer-status">ARMED</span>
+            <span id="status-backup" class="layer-status">—</span>
           </div>
-          <div id="plate-auditor" class="layer-plate" data-status="PASS">
+          <div id="plate-auditor" class="layer-plate" data-status="UNKNOWN">
             <span class="layer-name">3 · KERNEL AUDITOR</span>
-            <span id="status-auditor" class="layer-status">PASS</span>
+            <span id="status-auditor" class="layer-status">—</span>
           </div>
         </div>
       </section>
@@ -192,7 +187,7 @@
             Freeze Sweep
           </button>
           <button id="btn-audit-sample" type="button" class="bezel-btn">
-            Audit .kev Trace
+            Try Sample Trace
           </button>
           <button id="btn-capture-live" type="button" class="bezel-btn bezel-btn--amber">
             Capture Live .kev
@@ -202,7 +197,7 @@
     </main>
 
     <!-- RIGHT MARGIN INSPECTION FOLIO: Notched Index Tabs -->
-    <aside class="folio-bay" aria-label="Kernel Ledger and QNX Codelab Folio">
+    <aside class="folio-bay" aria-label="Trace log, QNX lab and saved runs">
       <div class="folio-tabs" role="tablist" aria-label="Folio sheets">
         <button
           id="tab-log"
@@ -215,7 +210,7 @@
           LOG
         </button>
         <button
-          id="tab-lab"
+          id="tab-lab" tabindex="-1"
           class="notched-tab"
           type="button"
           role="tab"
@@ -224,38 +219,43 @@
         >
           LAB
         </button>
+        <button id="tab-runs" tabindex="-1" class="notched-tab" type="button" role="tab"
+          aria-selected="false" aria-controls="sheet-runs">Runs</button>
       </div>
 
       <section id="sheet-log" class="folio-sheet" role="tabpanel" aria-labelledby="tab-log">
         <div class="audit-strip" aria-live="polite">
           <span class="shelf-heading">
-            <span>QNX traceprinter Audit</span>
+            <span>Trace Results</span>
             <span id="audit-samples">0 IPC</span>
           </span>
+          <span class="clock-readout" id="audit-source">Reading trace…</span>
           <span id="audit-verdict" class="audit-verdict" data-warn="false">LOADING...</span>
-          <span id="audit-metrics" class="clock-readout">p50: — · p99: — · Pulses: 0</span>
-          <div class="proof-export-rack" role="group" aria-label="Export cryptographic verification proof">
+          <span id="audit-metrics" class="clock-readout">Waiting for trace results</span>
+          <span class="clock-readout">The SLA is the time limit for a round trip (IPC). A pulse signals a fault. Relock means communication resumed.</span>
+          <div class="proof-export-rack" role="group" aria-label="Export trace audit">
             <button id="btn-export-md" type="button" class="bezel-btn bezel-btn--compact">
-              Export Proof (.MD)
+              Download Audit (.MD)
             </button>
             <button id="btn-export-json" type="button" class="bezel-btn bezel-btn--compact">
-              Export Proof (.JSON)
+              Download Audit (.JSON)
             </button>
           </div>
-          <span id="proof-status" class="clock-readout">SHA-256 CERTIFICATE READY</span>
+          <span id="proof-status" class="clock-readout">Download the current trace results. The digest identifies this audit.</span>
         </div>
 
         <div
-          id="trace-dropwell"
+          id="trace-dropwell" role="group"
           class="trace-dropwell"
           data-dragover="false"
           aria-label="Upload QNX .kev or traceprinter .txt capture"
         >
-          <span class="dropwell-title">DROP .KEV OR .TRACE.TXT CAPTURE</span>
-          <span id="dropwell-status" class="clock-readout">POST /api/trace/kev · /api/trace/ingest</span>
+          <span class="dropwell-title">Import a QNX trace</span>
+          <span id="dropwell-status" class="clock-readout" role="status">Choose or drop a .kev or .txt file up to 32 MB.</span>
           <input
             id="trace-file-input"
-            class="sr-only"
+            aria-label="Choose a QNX trace"
+            hidden
             type="file"
             accept=".kev,.txt,.trace"
           />
@@ -266,9 +266,23 @@
 
         <h2 class="shelf-heading">
           <span>Microkernel Event Ledger</span>
-          <span>LIVE</span>
+          <span id="ledger-source">REPLAY</span>
         </h2>
-        <ul id="ledger-list" class="ledger-list"></ul>
+        <ul id="ledger-list" aria-label="Recent recorder events" class="ledger-list"></ul>
+      </section>
+
+      <section id="sheet-runs" class="folio-sheet" role="tabpanel" aria-labelledby="tab-runs" hidden>
+        <h2>Saved runs</h2>
+        <p>Reports stay in this browser at this address. Download a copy before clearing site data.</p>
+        <form id="save-run">
+          <label for="project-name">Project name</label>
+          <input id="project-name" required maxlength="48" list="projects" autocomplete="off">
+          <datalist id="projects"></datalist>
+          <p id="current-run">Import a trace in Log to begin.</p>
+          <button disabled>Save current report</button>
+        </form>
+        <p role="status" id="run-status"></p>
+        <div id="run-history"></div>
       </section>
 
       <section id="sheet-lab" class="folio-sheet" role="tabpanel" aria-labelledby="tab-lab" hidden>

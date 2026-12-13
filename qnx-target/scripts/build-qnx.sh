@@ -32,9 +32,13 @@ docker run --rm --platform linux/amd64 \
   --mac-address 02:42:ac:11:00:80 \
   -v "$HOME/.qnx:/root/.qnx" \
   -v "${QNX_SDP_DIR}:/root/qnx800:ro" \
-  -v "${REPO_ROOT}:/workspace" \
+  --mount "type=bind,source=${REPO_ROOT},target=/workspace" \
   -w /workspace/qnx-target \
   "${IMAGE_NAME}" \
-  bash -lc "source /root/qnx800/qnxsdp-env.sh && make ARCH=${ARCH} qnx"
+  bash -lc 'if [[ ! -f Makefile ]]; then
+    echo "ERROR: Docker cannot see the VERNIER checkout. Share its parent folder with Docker and retry." >&2
+    exit 1
+  fi
+  source /root/qnx800/qnxsdp-env.sh && make "ARCH=$1" qnx' vernier-build "${ARCH}"
 
 echo "[VERNIER] Build complete. QNX 8.0 binaries are in qnx-target/build/${ARCH}/"

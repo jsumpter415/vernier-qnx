@@ -580,6 +580,11 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
         double expected_heading = sin((double)req.seq * 0.04) * 0.5;
         double actual_heading   = req.heading_rad;
         if (faults & FAULT_COURSE_DRIFT) {
+            /* Match this injected sample to the peer by request, even across restarts. */
+            char onset[96];
+            snprintf(onset, sizeof(onset), "VERNIER:DRIFT_ONSET seq=%u tx=%llu",
+                     req.seq, (unsigned long long)req.tx_cycles);
+            TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, 10, onset);
             actual_heading += 0.085; /* Deliberate trajectory slip beyond 0.015 tolerance */
         }
 
@@ -621,6 +626,8 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
         }
         pthread_mutex_unlock(&g_telemetry_lock);
 
+        /* Release the watchdog before formatting diagnostic output or sending UDP. */
+        MsgReply(ctp->rcvid, EOK, &rep, sizeof(rep));
         emit_trace_marker(rep.status == 0 ? "COURSE_OK" : "COURSE_DRIFT", req.seq, handler_us);
 
         char telemetry[320];
@@ -630,7 +637,6 @@ static int io_msg_handler(resmgr_context_t *ctp, io_msg_t *msg, RESMGR_OCB_T *oc
                  req.seq, handler_us, drift, rep.active_priority, faults, rep.status);
         send_udp_telemetry(telemetry);
 
-        MsgReply(ctp->rcvid, EOK, &rep, sizeof(rep));
         return _RESMGR_NOREPLY;
     }
 
@@ -677,7 +683,10 @@ int main(int argc, char **argv) {
     pthread_create(&t_udp, NULL, udp_fault_listener, NULL);
 
 #ifdef __QNX__
-    dispatch_t *dpp = dispatch_create();
+    /* Allow kernel timeouts to unblock synchronous requests even if the
+     * primary is paused and cannot process a server-side unblock pulse. */
+    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT);
+    dispatch_t *dpp = chid < 0 ? NULL : dispatch_create_channel(chid, 0);
     if (!dpp) {
         perror("dispatch_create");
         return EXIT_FAILURE;

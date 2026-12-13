@@ -4,7 +4,7 @@
  * Continuously cross-checks /dev/sentinel on a 500µs cadence via QNX MsgSend.
  * If the primary drifts beyond VERNIER_DRIFT_LIMIT, exceeds VERNIER_SLA_DEADLINE_US,
  * or dies abruptly, this peer catches the fault in microseconds, fires a native
- * MsgSendPulse failover notification, takes over course authority, and streams
+ * MsgSendPulse failover notification, selects the backup heading for the workbench, and streams
  * timestamped telemetry to the host Flight Recorder.
  */
 
@@ -13,6 +13,8 @@
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <semaphore.h>
+#include <time.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,17 @@ static atomic_int g_running = 1;
 static uint64_t g_cycles_per_sec = 1000000000ULL;
 
 #ifdef __QNX__
+static atomic_uint received_seq;
+static sem_t pulse_ack;
+static uint64_t session_id;
+
+static void incident_event(const char *stage, uint32_t seq) {
+    char text[112];
+    snprintf(text, sizeof(text), "VERNIER:%s seq=%u session=%llu", stage, seq,
+             (unsigned long long)session_id);
+    TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, 11, text);
+}
+
 /* Dedicated SCHED_FIFO prio-40 pulse consumer so failover_chid never overflows
  * and real QNX REC_PULSE events are recorded by tracelogger. */
 static void *pulse_consumer_thread(void *arg) {
@@ -46,6 +59,13 @@ static void *pulse_consumer_thread(void *arg) {
         int rcvid = MsgReceivePulse(chid, &pulse, sizeof(pulse), NULL);
         if (rcvid == 0) {
             if (pulse.code == _PULSE_CODE_DISCONNECT) break;
+            if (pulse.code == VERNIER_PULSE_FAILOVER || pulse.code == VERNIER_PULSE_DEADLINE ||
+                pulse.code == VERNIER_PULSE_DRIFT) {
+                uint32_t id = (uint32_t)pulse.value.sival_int;
+                incident_event("PULSE_RECEIVED", id);
+                atomic_store_explicit(&received_seq, id, memory_order_release);
+                sem_post(&pulse_ack);
+            }
         }
     }
     return NULL;
@@ -87,7 +107,12 @@ int main(int argc, char **argv) {
     int failover_chid = ChannelCreate(_NTO_CHF_FIXED_PRIORITY);
     int failover_coid = ConnectAttach(0, 0, failover_chid, _NTO_SIDE_CHANNEL, 0);
     pthread_t t_pulse;
-    pthread_create(&t_pulse, NULL, pulse_consumer_thread, &failover_chid);
+    session_id = now_cycles();
+    if (sem_init(&pulse_ack, 0, 0) != 0 || failover_chid < 0 || failover_coid < 0 ||
+        pthread_create(&t_pulse, NULL, pulse_consumer_thread, &failover_chid) != 0) {
+        fprintf(stderr, "Cannot start watchdog notification channel.\n");
+        return EXIT_FAILURE;
+    }
 #endif
 
     int udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -118,7 +143,8 @@ int main(int argc, char **argv) {
     uint32_t seq = 0;
     uint32_t seen_reset_epoch = 0;
     int latched_failover = 0;
-    int prev_fault_state = 0;
+    uint32_t incident = 0;
+    int backup_selected = 0;
     int primary_lost = (fd < 0);
     uint64_t primary_lost_cycles = primary_lost ? now_cycles() : 0ULL;
     double last_recovery_us = 0.0;
@@ -128,7 +154,7 @@ int main(int argc, char **argv) {
            sla_deadline_us, VERNIER_CYCLE_PERIOD_US);
 
     while (atomic_load(&g_running)) {
-        seq++;
+        if (++seq == 0) ++seq; /* reserve zero for idle */
         if (fd < 0) {
             fd = open(VERNIER_DEVICE_PATH, O_RDWR);
         }
@@ -148,6 +174,7 @@ int main(int argc, char **argv) {
         memset(&rep, 0, sizeof(rep));
 
         int ipc_ok = 0;
+        int timed_out = 0;
 #ifdef __QNX__
         if (fd >= 0) {
             io_msg_t hdr;
@@ -160,8 +187,21 @@ int main(int argc, char **argv) {
             SETIOV(&siov[0], &hdr, sizeof(hdr));
             SETIOV(&siov[1], &req, sizeof(req));
 
-            if (MsgSendvs(fd, siov, 2, &rep, sizeof(rep)) == 0) {
+            /* Bound a stalled request separately from the measured 250 us SLA. */
+            uint64_t timeout_ns = 10000000ULL;
+            struct sigevent unblock;
+            SIGEV_UNBLOCK_INIT(&unblock);
+            if (TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY,
+                             &unblock, &timeout_ns, NULL) == -1) {
+                perror("TimerTimeout");
+                return EXIT_FAILURE;
+            }
+            int rc = MsgSendvs(fd, siov, 2, &rep, sizeof(rep));
+            if (rc == 0 && rep.seq == seq) {
                 ipc_ok = 1;
+            } else if (rc < 0 && errno == ETIMEDOUT) {
+                incident_event("IPC_TIMEOUT", seq);
+                timed_out = 1;
             } else {
                 close(fd);
                 fd = -1;
@@ -174,6 +214,21 @@ int main(int argc, char **argv) {
 #endif
         uint64_t t1 = now_cycles();
         double rtt_us = cycles_to_us(t1 - t0);
+
+#ifdef __QNX__
+        /* Record detection separately even if a deadline miss takes pulse precedence. */
+        if (ipc_ok && rep.seq == seq && rep.measured_drift > VERNIER_DRIFT_LIMIT) {
+            char detected[96];
+            snprintf(detected, sizeof(detected), "VERNIER:DRIFT_DETECTED seq=%u tx=%llu",
+                     seq, (unsigned long long)t0);
+            TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, 11, detected);
+        }
+        if (ipc_ok && rep.seq == seq) {
+            char sample[96];
+            snprintf(sample, sizeof(sample), "VERNIER:IPC_RTT seq=%u rtt=%.3fus", seq, rtt_us);
+            TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, 11, sample);
+        }
+#endif
 
         /* Drain lock-free SPSC /vernier_ring with acquire semantics for zero-copy SHM latency */
         if (shm_ring == NULL) {
@@ -233,15 +288,16 @@ int main(int argc, char **argv) {
         if (ipc_ok && rep.reset_epoch > seen_reset_epoch) {
             seen_reset_epoch = rep.reset_epoch;
             latched_failover = 0;
-            prev_fault_state = 0;
+
             last_recovery_us = 0.0;
         }
 
         const char *verdict = "NOMINAL";
         int pulse_code = 0;
+        int pulse_sent = 0;
 
         if (!ipc_ok) {
-            verdict = "FAILOVER_PRIMARY_DEAD";
+            verdict = timed_out ? "FAILOVER_IPC_TIMEOUT" : "FAILOVER_PRIMARY_DEAD";
             pulse_code = VERNIER_PULSE_FAILOVER;
             latched_failover = 1;
         } else if (rtt_us > sla_deadline_us) {
@@ -255,23 +311,66 @@ int main(int argc, char **argv) {
         }
 
 #ifdef __QNX__
-        /* Fire MsgSendPulse & TraceEvent on rising-edge fault transitions so
-         * tracelogger stays clean and pulse queues never saturate. */
-        if (pulse_code != 0 && !prev_fault_state) {
-            MsgSendPulse(failover_coid, 40, pulse_code, (int)seq);
-            char ev[96];
-            snprintf(ev, sizeof(ev), "VERNIER:%s seq=%u rtt=%.2fus", verdict, seq, rtt_us);
+        /* One notification per continuous fault. Retry a failed send on the next check.
+         * The receiver may run before MsgSendPulse returns, so record both edges. */
+        if (pulse_code && !incident) {
+            incident_event("FAULT_DETECTED", seq);
+            pulse_sent = MsgSendPulse(failover_coid, 40, pulse_code, (int)seq) == 0;
+            incident_event(pulse_sent ? "PULSE_SENT" : "PULSE_FAILED", seq);
+
+            char ev[128];
+            snprintf(ev, sizeof(ev), "VERNIER:%s seq=%u rtt=%.3fus session=%llu",
+                     verdict, seq, rtt_us, (unsigned long long)session_id);
             TraceEvent(_NTO_TRACE_INSERTUSRSTREVENT, 11, ev);
+            /* Wait only on this fault cycle. A late pulse may never select
+             * a backup on a healthy cycle or suppress the next notification. */
+            if (pulse_sent) {
+                struct timespec until;
+                clock_gettime(CLOCK_MONOTONIC, &until);
+                until.tv_nsec += 3000000L;
+                if (until.tv_nsec >= 1000000000L) {
+                    ++until.tv_sec;
+                    until.tv_nsec -= 1000000000L;
+                }
+                for (;;) {
+                    if (sem_timedwait_monotonic(&pulse_ack, &until) != 0) {
+                        if (errno == EINTR && atomic_load(&g_running)) continue;
+                        break;
+                    }
+                    if (atomic_load_explicit(&received_seq, memory_order_acquire) == seq) {
+                        incident = seq;
+                        backup_selected = 1;
+                        incident_event("BACKUP_SELECTED", incident);
+                        break;
+                    }
+                }
+                if (!backup_selected) incident_event("ACK_MISSING", seq);
+            }
+        } else if (backup_selected && !pulse_code) {
+            incident_event("PRIMARY_HEALTHY", incident);
+            backup_selected = 0;
+            incident_event("PRIMARY_SELECTED", incident);
+            incident = 0;
+            atomic_store(&received_seq, 0);
         }
 #endif
-        prev_fault_state = (pulse_code != 0);
+        /* Only select a known-good course. This output is local to the workbench. */
+        const char *source = backup_selected ? "backup" : pulse_code ? "unavailable" : "primary";
+        char heading[48] = "null";
+        if (backup_selected || !pulse_code) {
+            snprintf(heading, sizeof(heading), "%.6f", backup_selected ? nominal_heading : rep.expected_heading_rad);
+        }
 
+        char handler[48] = "null";
+        if (ipc_ok && rep.seq == seq && rep.reply_cycles >= rep.rx_cycles) {
+            snprintf(handler, sizeof(handler), "%.2f", cycles_to_us(rep.reply_cycles - rep.rx_cycles));
+        }
         char telemetry[448];
         snprintf(telemetry, sizeof(telemetry),
                  "{\"layer\":\"backup\",\"seq\":%u,\"rtt_us\":%.2f,\"shm_rtt_us\":%.2f,\"drift\":%.5f,"
-                 "\"priority\":40,\"latched\":%d,\"recovery_us\":%.2f,\"verdict\":\"%s\"}\n",
+                 "\"course_source\":\"%s\",\"heading_rad\":%s,\"handler_us\":%s,\"pulse_sent\":%d,\"priority\":40,\"latched\":%d,\"recovery_us\":%.2f,\"verdict\":\"%s\"}\n",
                  seq, rtt_us, last_shm_rtt_us, rep.measured_drift,
-                 latched_failover, last_recovery_us, verdict);
+                 source, heading, handler, pulse_sent, latched_failover, last_recovery_us, verdict);
         sendto(udp_sock, telemetry, strlen(telemetry), 0,
                (struct sockaddr *)&host_addr, sizeof(host_addr));
 

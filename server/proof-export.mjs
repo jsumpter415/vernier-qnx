@@ -1,8 +1,8 @@
 /**
  * VERNIER v3 — Deterministic SHA-256 Verification Proof Exporter
  *
- * Produces a cryptographically signed (SHA-256 over canonical JSON) QNX 8.0
- * microsecond determinism proof certificate in JSON or Markdown format.
+ * Produces a QNX 8.0 trace audit report with a SHA-256 digest over its
+ * canonical JSON payload.
  */
 
 import crypto from "node:crypto";
@@ -35,18 +35,19 @@ function percentileFromArray(values, p) {
  * Build a deterministic verification proof object with SHA-256 digest over canonical JSON.
  */
 export function buildVerificationProof(snapshot = {}, audit = null) {
+  // An uploaded trace is independent of the running scope, including replay frames.
+  if (audit) snapshot = { mode: "trace", clockCyclesHz: audit.clockCyclesHz };
   const latest = snapshot?.latest || {};
   const history = Array.isArray(snapshot?.history) ? snapshot.history : [];
   const histRtts = history.map((h) => h.backupRttUs).filter((n) => typeof n === "number" && n > 0);
 
-  const hasAuditSamples = Boolean(audit && typeof audit.ipcSamples === "number" && audit.ipcSamples > 0);
-  const ipcStats = hasAuditSamples
+  const ipcStats = audit
     ? {
-        p50Us: Number((audit.p50Us ?? 0).toFixed(2)),
-        p95Us: Number((audit.p95Us ?? 0).toFixed(2)),
-        p99Us: Number((audit.p99Us ?? 0).toFixed(2)),
-        maxUs: Number((audit.maxUs ?? 0).toFixed(2)),
-        samples: audit.ipcSamples,
+        p50Us: audit.ipcSamples > 0 ? audit.p50Us : null,
+        p95Us: audit.ipcSamples > 0 ? audit.p95Us : null,
+        p99Us: audit.ipcSamples > 0 ? audit.p99Us : null,
+        maxUs: audit.ipcSamples > 0 ? audit.maxUs : null,
+        samples: audit.ipcSamples ?? 0,
       }
     : {
         p50Us: percentileFromArray(histRtts, 50),
@@ -56,7 +57,7 @@ export function buildVerificationProof(snapshot = {}, audit = null) {
         samples: histRtts.length,
       };
 
-  const isLive = snapshot?.mode === "live_qemu";
+  const isLive = Boolean(audit) || snapshot?.mode === "live_qemu";
   const hasNum = (v) => typeof v === "number" && Number.isFinite(v);
 
   const shmLatestUs = hasNum(latest.shmRttUs)
@@ -94,15 +95,26 @@ export function buildVerificationProof(snapshot = {}, audit = null) {
 
   const verdict =
     audit?.verdict ||
-    (snapshot?.latched ? snapshot?.latchReason || "FAILOVER_VERIFIED" : "NOMINAL_LOCK");
+    (snapshot?.latched ? snapshot?.latchReason || "FAILOVER_OBSERVED" : "NOMINAL_LOCK");
 
   const auditSummary = {
+    traceSha256: audit?.traceSha256 ?? null,
+    handoff: audit?.handoff ?? null,
+    ipcTimeouts: audit?.ipcTimeouts ?? 0,
+    driftDetection: audit?.driftDetection ?? null,
+    ipcSource: audit?.ipcSource ?? null,
+    invalidSamples: audit?.invalidSamples ?? 0,
     verdict: audit?.verdict ?? "NO_TRACE",
     eventCount: audit?.eventCount ?? 0,
     ipcSamples: audit?.ipcSamples ?? 0,
     handlerSamples: audit?.handlerSamples ?? 0,
     slaBreaches: audit?.slaBreaches ?? 0,
-    failoverPulses: audit?.failoverPulses ?? 0,
+    ipcSla: audit?.ipcSla ?? "INSUFFICIENT_EVIDENCE",
+    watchdogRttBreaches: audit?.watchdogRttBreaches ?? 0,
+    unmeasuredDeadlineMarkers: audit?.unmeasuredDeadlineMarkers ?? 0,
+    failover: audit?.failover ?? "NOT_OBSERVED",
+    failoverMarkers: audit?.failoverMarkers ?? 0,
+    failoverPulses: audit?.failoverPulses ?? null,
     priorityBoosts: audit?.priorityBoosts ?? 0,
     maxPrioritySeen: audit?.maxPrioritySeen ?? 0,
     swimlaneSpans: audit?.swimlane?.spans?.length ?? 0,
@@ -121,7 +133,7 @@ export function buildVerificationProof(snapshot = {}, audit = null) {
   const payload = {
     verdict,
     targetMode: snapshot?.mode || "replay",
-    clockCyclesHz: snapshot?.clockCyclesHz ?? 1000000000,
+    clockCyclesHz: snapshot?.clockCyclesHz ?? null,
     slaLimitUs: audit?.slaLimitUs ?? snapshot?.stats?.slaLimitUs ?? 250,
     ipcStats,
     shmStats: {
@@ -150,12 +162,13 @@ export function buildVerificationProof(snapshot = {}, audit = null) {
  * Format a verification proof object as a structured Markdown certificate.
  */
 export function formatProofMarkdown(proof) {
+  const formatUs = (value) => value == null ? "N/A" : `${value} µs`;
   const lines = [
-    "# VERNIER — QNX Neutrino 8.0 Determinism Proof Certificate",
+    "# VERNIER — QNX Neutrino 8.0 Trace Audit",
     "",
     `- **Verdict:** \`${proof.verdict}\``,
     `- **Target Mode:** \`${proof.targetMode}\``,
-    `- **ClockCycles Frequency:** \`${proof.clockCyclesHz} Hz\``,
+    `- **ClockCycles Frequency:** \`${proof.clockCyclesHz ? proof.clockCyclesHz + " Hz" : "N/A"}\``,
     `- **SLA Ceiling:** \`${proof.slaLimitUs} µs\``,
     `- **SHA-256 Digest:** \`${proof.sha256}\``,
     "",
@@ -163,10 +176,10 @@ export function formatProofMarkdown(proof) {
     "",
     "| Metric | Value |",
     "| --- | --- |",
-    `| p50 Latency | ${proof.ipcStats.p50Us} µs |`,
-    `| p95 Latency | ${proof.ipcStats.p95Us} µs |`,
-    `| p99 Latency | ${proof.ipcStats.p99Us} µs |`,
-    `| Max Latency | ${proof.ipcStats.maxUs} µs |`,
+    `| p50 Latency | ${formatUs(proof.ipcStats.p50Us)} |`,
+    `| p95 Latency | ${formatUs(proof.ipcStats.p95Us)} |`,
+    `| p99 Latency | ${formatUs(proof.ipcStats.p99Us)} |`,
+    `| Max Latency | ${formatUs(proof.ipcStats.maxUs)} |`,
     `| Audited Samples | ${proof.ipcStats.samples} |`,
     "",
     "## 2. Zero-Copy Shared Memory (`/vernier_ring`) vs IPC",
@@ -186,15 +199,21 @@ export function formatProofMarkdown(proof) {
     "## 4. Phoenix Self-Healing Supervisor",
     "",
     `- **Last Respawn / Relock Recovery:** ${
-      proof.phoenixRecoveryUs !== null ? `\`${proof.phoenixRecoveryUs} µs\`` : "`N/A (no primary kill observed)`"
+      proof.phoenixRecoveryUs !== null ? `\`${proof.phoenixRecoveryUs} µs\`` : "`N/A`"
     }`,
     "",
     "## 5. Independent `.kev` Kernel Trace Audit",
     "",
     `- **Audit Verdict:** \`${proof.auditSummary.verdict}\``,
+    `- **Trace text SHA-256:** ${proof.auditSummary.traceSha256 ?? "N/A"}`,
+    `- **IPC source:** ${proof.auditSummary.ipcSource ?? "N/A"} (${proof.auditSummary.invalidSamples} invalid samples)`,
+    `- **IPC timeouts:** ${proof.auditSummary.ipcTimeouts}`,
+    `- **Software course selection:** ${proof.auditSummary.handoff?.completed ?? 0} complete cycles, ${proof.auditSummary.handoff?.incomplete ?? 0} incomplete, ${proof.auditSummary.handoff?.sendFailures ?? 0} failed sends. Maximum detection to selection ${formatUs(proof.auditSummary.handoff?.maxSelectionUs)}.`,
+    `- **Injected drift to detection:** ${proof.auditSummary.driftDetection?.samples ?? 0} pairs, maximum ${formatUs(proof.auditSummary.driftDetection?.maxUs)}, ${proof.auditSummary.driftDetection?.unmatched ?? 0} unmatched or ambiguous requests`,
     `- **Total Events:** ${proof.auditSummary.eventCount}`,
-    `- **SLA Breaches:** ${proof.auditSummary.slaBreaches}`,
-    `- **Failover Pulses (\`MsgSendPulse\`):** ${proof.auditSummary.failoverPulses}`,
+    `- **IPC SLA:** \`${proof.auditSummary.ipcSla}\` (${proof.auditSummary.slaBreaches} matched trace breaches, ${proof.auditSummary.watchdogRttBreaches} watchdog RTT breach markers, ${proof.auditSummary.unmeasuredDeadlineMarkers} unmeasured deadline markers)`,
+    `- **Failover Evidence:** \`${proof.auditSummary.failover}\` (${proof.auditSummary.failoverMarkers} watchdog markers)`,
+    `- **Watchdog process pulses (\`MsgSendPulse\`):** ${proof.auditSummary.failoverPulses ?? "N/A"}`,
     `- **Priority Inheritance Boosts (\`THPRIORITY\`):** ${proof.auditSummary.priorityBoosts}`,
     `- **Max Priority Observed:** ${proof.auditSummary.maxPrioritySeen}`,
     `- **Swimlane Spans / IPC Edges:** ${proof.auditSummary.swimlaneSpans} spans, ${proof.auditSummary.ipcNodes} nodes, ${proof.auditSummary.ipcEdges} edges`,
